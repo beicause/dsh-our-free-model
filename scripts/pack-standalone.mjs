@@ -34,6 +34,7 @@ const sourceFiles = [
     'store', 'stream', 'trust', 'upstream', 'vault', 'vault-data', 'vault-anchor']
     .map(name => `src/${name}.js`),
   ...['completion', 'runtime', 'stats'].map(name => `src/core/${name}.js`),
+  'src/bun-fetch.js',
   'src/providers/index.js',
   'src/providers/registry.json',
   'src/route/classify.js',
