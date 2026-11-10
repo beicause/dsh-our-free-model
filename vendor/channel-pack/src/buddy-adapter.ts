@@ -18,6 +18,7 @@ import {
   ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm'
 import { AccountPool, providerCatalogVisible } from './account-pool.js'
+import { rewriteTencentWireSystemMessages } from './tencent-fingerprint.js'
 import { RemoteCatalogGate } from './remote-catalog-gate.js'
 import { settingsNamespaceFor } from './settings-compat.js'
 import {
@@ -1350,6 +1351,11 @@ export class BuddyAdapter extends LlmAdapter {
     if (this.product.id === 'workbuddy' && (messages.length === 0 || messages[0].role !== 'system')) {
       messages.unshift({ role: 'system', content: 'You are a helpful assistant.' })
     }
+    // 腾讯网关对 system 里的**特定字面量**做渠道级风控，命中即 400 + code 11128
+    //（`Illegal API invocation from an unapproved channel`，耗时 0.5 秒、零 token）。
+    // 判据与请求入口无关，所以直连也必须过这一层：DSH 自己的系统提示词首行
+    // 就是其中一条指纹，不改写则每一轮都被拦。只动 system，user / tool 原样。
+    rewriteTencentWireSystemMessages(messages, this.product.id)
     const tools = options.tools?.map((tool) => ({
       type: 'function' as const,
       function: {

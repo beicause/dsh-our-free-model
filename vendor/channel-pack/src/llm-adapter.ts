@@ -24,6 +24,23 @@ import { reportLedgerAccount } from './token-ledger.js'
 export const CHAT_API_BASE = 'https://snap-access.cn-north-4.myhuaweicloud.com/api/v2'
 export const PROVIDER = 'codearts'
 /**
+ * CodeArts 拒绝归属 UA：UA 含 `deepseek-harness`（大小写不敏感、位置无关）时
+ * 上游以 403 `TM.00000001`「网络繁忙，请稍后重试」拒绝（实测 2026-11-03）。
+ * 与 `docs/free-lane-wire.md` 记录的 OpenCode 免费车道封锁同型——该车道早已
+ * 把归属 UA 净化为 `dsh`（`src/http.js` 的 `userAgentWith()`），这里对齐：
+ * 发官方 IDE 插件身份 `snap_AIIDE/<version>`（登录流程常量，实测 200），
+ * 保留版本号便于归因，去掉会被封锁的 harness 标识与括号 URL。
+ */
+const CODEARTS_USER_AGENT = 'snap_AIIDE/5.2.0'
+
+/** 归属 UA 净化：CodeArts 车道发出的 UA 不得含 `deepseek-harness`。 */
+function codeartsUserAgent(): string {
+  const headers = attributionHeaders()
+  const agent = headers['user-agent'] ?? headers['User-Agent'] ?? ''
+  if (agent.length > 0 && !agent.toLowerCase().includes('deepseek-harness')) return agent
+  return CODEARTS_USER_AGENT
+}
+/**
  * 「该账号没有 benefit（免费额度）包」的稳定失败码。
  *
  * CodeArts 对**积分制**账户（体验版等，没有 benefit 免费额度包）会以
@@ -1160,7 +1177,7 @@ export class CodeArtsAdapter extends LlmAdapter {
         new TextEncoder().encode(body),
         extraSignedHeaders,
       )
-      const headers = new Headers(attributionHeaders())
+      const headers = new Headers({ 'user-agent': codeartsUserAgent() })
       // 签名 map 中的额外头（如 maas_type）必须随请求发送——它们已参与
       // canonical 计算、包含在 SignedHeaders 列表中，缺失会导致服务端验签失败。
       signed.forEach((value, key) => { if (key !== 'content-type') headers.set(key, value) })

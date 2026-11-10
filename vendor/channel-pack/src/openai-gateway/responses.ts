@@ -81,7 +81,7 @@ import {
 } from './messages.js'
 import { normalizeUpstreamFailure } from './model-errors.js'
 import { failureToOpenAiError, withSuggestion, type SuggestionHook } from './stream.js'
-import { rewriteTencentContentFingerprints } from './tencent-fingerprint.js'
+import { rewriteTencentContentFingerprints } from '../tencent-fingerprint.js'
 import { toOpenAiUsage } from './usage.js'
 
 /** 请求体形状（只声明我们用到的字段；其余原样忽略）。 */

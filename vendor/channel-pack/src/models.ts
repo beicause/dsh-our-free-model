@@ -49,8 +49,17 @@ const CODEARTS_BENEFIT_CACHE_FILENAME = 'codearts_benefit_models.json'
  * 它们是后端另外注册的非 benefit 模型，带上 maas_type 会报 unsupported model。
  * 尤其注意 gateway/config 返回的是它们的**带日期后缀**形态
  * （`deepseek-v4-flash-0731`），归一化后落到这两个 id —— 绝不能连带标成 benefit。
+ *
+ * 实证（2026-11-10）：华为已把 benefit 通道整条下架——带 `maas_type: benefit`
+ * 的 chat 请求在 APIG 层直接 404 `APIG.0101 The API does not exist or has not
+ * been published in the environment`（chat 与 gateway/config 两个端点都一样），
+ * 而同样的模型不带该头走普通 `/api/v2/chat/completions` 通道正常出流
+ * （glm-5.3-flash、deepseek-v4.1-flash 均已进 /v1/model/builtin 常规模型列表）。
+ * 故清空兜底集合：所有模型默认走普通通道。若将来 benefit 通道恢复，
+ * `fetchCodeArtsRemoteModels` 会把 gateway/config 下发的 benefit id 重新写进
+ * 缓存（见 {@link saveBenefitCache}），动态判定自行恢复，无需改代码。
  */
-export const CODEARTS_BENEFIT_FALLBACK: readonly string[] = ['glm-5.3-flash', 'deepseek-v4.1-flash']
+export const CODEARTS_BENEFIT_FALLBACK: readonly string[] = []
 
 /** 动态模型拉取超时（ms）。 */
 const FETCH_TIMEOUT_MS = 10_000
