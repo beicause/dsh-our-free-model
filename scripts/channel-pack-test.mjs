@@ -292,11 +292,13 @@ async function verifySourceRegressions({ ctx, adapters, call, creds }) {
   const shared = await import('../vendor/channel-pack/src/openai-compat.ts')
 
   // Tenant gateway content filter: system literals that draw HTTP 400 / code 11128.
-  // Both Tencent products must rewrite them on the direct lane, and nothing else may.
+  // The flagged lanes must rewrite them on the direct lane, and nothing else may.
   const fingerprint = await import('../vendor/channel-pack/src/tencent-fingerprint.ts')
   const poisoned = 'You are an AI agent powered by DeepSeek Harness.\n\nMain branch (you will usually use this for PRs): master'
-  const cleaned = 'You are an AI agent running on DeepSeek Harness.\n\nMain branch (PRs usually go here): master'
-  for (const provider of ['buddy', 'workbuddy']) {
+  // The identity line lands fully in Chinese: the brand-word catch-all runs after
+  // the sentence rule, so 'DeepSeek Harness' inside the replacement is rewritten too.
+  const cleaned = 'You are an AI agent running on 深度求索驾驭框架.\n\nMain branch (PRs usually go here): master'
+  for (const provider of ['buddy', 'workbuddy', 'qoder', 'qodercn', 'trae', 'codearts']) {
     const wire = [{ role: 'system', content: poisoned }, { role: 'user', content: poisoned }]
     fingerprint.rewriteTencentWireSystemMessages(wire, provider)
     assert.equal(wire[0].content, cleaned, `${provider}: system fingerprints are rewritten`)
@@ -305,12 +307,12 @@ async function verifySourceRegressions({ ctx, adapters, call, creds }) {
     fingerprint.rewriteTencentWireSystemMessages(clean, provider)
     assert.equal(clean[0].content, 'You are a helpful assistant.', `${provider}: clean system text is byte-identical`)
   }
-  for (const provider of ['shared', 'lobsterai', 'trae', 'codearts']) {
+  for (const provider of ['shared', 'lobsterai']) {
     const wire = [{ role: 'system', content: poisoned }]
     fingerprint.rewriteTencentWireSystemMessages(wire, provider)
-    assert.equal(wire[0].content, poisoned, `${provider}: non-Tencent providers are untouched`)
+    assert.equal(wire[0].content, poisoned, `${provider}: unlisted providers are untouched`)
   }
-  console.log('ok  腾讯系内容指纹：buddy / workbuddy 的 system 被改写，user 与非腾讯系逐字符不变')
+  console.log('ok  内容级指纹：buddy / workbuddy / qoder / qodercn / trae / codearts 的 system 被改写，user 与非名单车道逐字符不变')
 
   for (const [file, provider] of [
     ['openai-compat', 'shared'], ['buddy-adapter', 'buddy'], ['lobsterai-adapter', 'lobsterai'],

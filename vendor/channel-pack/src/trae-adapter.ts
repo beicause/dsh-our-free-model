@@ -49,6 +49,7 @@ import {
 import { TRAE, type TraeFallbackModel, type TraeProduct } from './trae-product.js'
 import { classifyTraeError, recordsTraeRateLimit, shouldRotateTraeAccount } from './trae-errors.js'
 import { normalizeHarnessMessages } from './message-shape.js'
+import { rewriteTencentWireSystemMessages } from './tencent-fingerprint.js'
 import { createBlankReasoningSuppressor, createReasoningLoopDetector, hasUsableToolName, isProseTruncatedByStopString, isReasoningLoopGuardEnabled, isTruncatedArguments, normalizeToolArguments, readWithIdleTimeout, reasoningLoopFailure, resolveEmptyResponseReason, resolveToolPairing, splitThinkTaggedContent, stripBareThinkCloseTagIfEnabled, stripCourseLeakFromHistoryContent, stripCourseLeakIfEnabled } from './sse.js'
 import {
   registerAdapterIdempotent,
@@ -1047,6 +1048,12 @@ export class TraeAdapter extends LlmAdapter {
         ...wireMessages,
       ]
     }
+    // system 里的英文品牌字面量（`You are an AI agent powered by DeepSeek Harness.`
+    // 等）是国内车道的风控特征串，TRAE 与腾讯系同型，故复用同一层改写。放在
+    // system 并回 messages **之后**：两个来源（历史 system 消息、`options.system`）
+    // 至此才合成一个数组，改一次即可覆盖。只动 system，user / tool 原样
+    // （见 `tencent-fingerprint.ts` 的实测表）。
+    rewriteTencentWireSystemMessages(openaiBody.messages as Array<Record<string, unknown>>, PROVIDER)
 
     // ⚠️ **这里刻意没有本地历史闸门**（2026-10-04 删除，此前是一道字符预算裁剪）。
     // 唯一的限制是 **DSH 自己的压缩点**（`声明的窗口 × 0.8`）—— 与其余 13 个

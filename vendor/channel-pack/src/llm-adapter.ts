@@ -12,6 +12,7 @@ import { settingsNamespaceFor } from './settings-compat.js'
 import { nextUtc8DayStartMs } from './model-queue.js'
 import { isCodeArtsBenefitModel } from './models.js'
 import { normalizeHarnessMessages } from './message-shape.js'
+import { rewriteTencentWireSystemMessages } from './tencent-fingerprint.js'
 import { directFetch } from './direct-fetch.js'
 import { signRequestHuawei } from './sign.js'
 import { createBlankReasoningSuppressor, createReasoningLoopDetector, hasUsableToolName, isReasoningLoopGuardEnabled, isTruncatedArguments, normalizeToolArguments, readWithIdleTimeout, reasoningLoopFailure, resolveEmptyResponseReason, resolveToolPairing, stripCourseLeakFromHistoryContent, stripCourseLeakIfEnabled } from './sse.js'
@@ -1076,6 +1077,11 @@ export class CodeArtsAdapter extends LlmAdapter {
     if (options.system !== undefined && options.system.length > 0) {
       messages.unshift({ role: 'system', content: options.system })
     }
+    // system 里的英文品牌字面量（`You are an AI agent powered by DeepSeek Harness.`
+    // 等）是国内车道的风控特征串，CodeArts 与腾讯系同型，故复用同一层改写。
+    // 放在 unshift **之后**才能一并覆盖 `options.system`；下方 DSML 模式再补的那条
+    // 中文提示（`buildDsmlSystemPrompt`）全是中文，没有可改写的指纹。
+    rewriteTencentWireSystemMessages(messages, PROVIDER)
     // 将 harness 工具模式以 OpenAI function 格式告知模型，
     // 与 deepseek 适配器序列化 GenerateOptions.tools 的方式一致。
     const tools = options.tools?.map((tool) => ({

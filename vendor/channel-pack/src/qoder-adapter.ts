@@ -33,6 +33,7 @@ import { QoderEncryptedInfer, type QoderInferMessage, type QoderInferRequest, ty
 import { unwrapQoderEnvelopeStream } from './qoder-envelope.js'
 import { QODER, type QoderFallbackModel, type QoderModelPromotion, type QoderProduct } from './qoder-product.js'
 import { projectRequestImage, type ImageRequestTarget } from './image-budget.js'
+import { rewriteTencentContentFingerprints, rewriteTencentWireSystemMessages } from './tencent-fingerprint.js'
 import {
   registerAdapterIdempotent,
 } from './llm-register-compat.js'
@@ -669,8 +670,13 @@ export class QoderAdapter extends LlmAdapter {
     //
     // 目录 key（`qfmodel` 等）只有这条路能用；公开端点是另一套通用名。
     const messages = serializeMessages(options.messages, imageUrls)
+    // 系统提示里的英文品牌字面量（`You are an AI agent powered by DeepSeek Harness.` 等）
+    // 是国内车道的风控特征串，故与腾讯系走同一层改写。Qoder 的 system 有两个出口：
+    // 历史消息里的 `role:'system'`，以及下面这个独立的 `systemText` 字段（不进
+    // messages，最终落在加密请求体的 `system` 数组里），两处都要过一遍。
+    rewriteTencentWireSystemMessages(messages, this.product.id)
     const systemText = options.system !== undefined && options.system.length > 0
-      ? options.system
+      ? rewriteTencentContentFingerprints(options.system, this.product.id)
       : undefined
 
     /** 最后一条 user 消息即本轮提问；其余作为历史。 */

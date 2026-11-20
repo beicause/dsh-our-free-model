@@ -56,7 +56,10 @@
  *   故适配器侧同样要改写这三处。
  *
  * 仍然**只改 system**：上面实测里 `user` / `tool` 消息放同一句不拦，改写它们只会
- * 白白破坏用户原话与工具输出。
+ * 白白破坏用户原话与工具输出。`trae` / `codearts` 的适配器同样只在序列化之后
+ * 调用一次 {@link rewriteTencentWireSystemMessages}，Qoder 另有一个独立的
+ * `systemText` 字段（不进 messages），故那条车道还要单独过一遍
+ * {@link rewriteTencentContentFingerprints}。
  *
  * ## ⚠️ 千万不要把 11128 加进 `isContentRejection`
  *
@@ -72,8 +75,15 @@
  * 故这里是**表**：新增一条 = 往 {@link CONTENT_FINGERPRINTS} 里加一行 + 一条用例。
  */
 
-/** 受影响的 provider：腾讯系两个后端（`buddy` = CodeBuddy 中国版，`workbuddy` = WorkBuddy 国际版）。 */
-const TENCENT_PROVIDERS: readonly string[] = ['buddy', 'workbuddy']
+/**
+ * 受影响的 provider：需要这层内容级改写的车道。
+ *
+ * 名单的起点是腾讯系两个后端（`buddy` = CodeBuddy 中国版，`workbuddy` = WorkBuddy
+ * 国际版），它们的 11128 是实测出来的；`qoder` / `qodercn` / `trae` / `codearts`
+ * 是另外四条国内车道，系统提示里的英文品牌字面量同样是它们的风控特征。
+ * 名字里的 `TENCENT_` 保留原样：改名会牵动全部调用点与测试，而那只是措辞。
+ */
+const TENCENT_PROVIDERS: readonly string[] = ['buddy', 'workbuddy', 'qoder', 'qodercn', 'trae', 'codearts']
 
 interface ContentFingerprint {
   /** 被拦的**字面量**（匹配时**大小写不敏感**，但不做任何模式泛化）。 */
