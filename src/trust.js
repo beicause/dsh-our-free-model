@@ -82,9 +82,19 @@ export function connectionAdmissionView(service) {
  * @param {object|undefined} connection - the harness `connection` service, when the composition mounts one
  * @param {(decision: {status: number, source: string, reason: string}) => void} [onRejection]
  *   fixed diagnostic fields only; never request headers or error text
+ * @param {{principal: {kind: string}, signal: AbortSignal}} [peer] - the Peer the Host
+ *   authorized for this route before invoking its handler, when it supplies one
  * @returns {number|undefined}
  */
-export function rejectionFor(req, connection, onRejection) {
+export function rejectionFor(req, connection, onRejection, peer) {
+  // A Host that authorizes the route before dispatch (dsh 0.2.3 and later) hands
+  // the admitted Peer to the handler, so re-asking the connection service would
+  // repeat a decision already made — and on that Host the read happens under this
+  // plugin's context, which does not inject the service it reaches through.
+  if (peer !== undefined) {
+    if (peer.principal?.kind === 'owner' && peer.signal?.aborted === false) return undefined
+    return 403
+  }
   let decision
   try {
     // Hosts before dsh 0.1.7 publish the same decision under the older name

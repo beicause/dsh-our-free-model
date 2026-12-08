@@ -190,5 +190,22 @@ check('the view takes a thunk and consults it from the moment the service appear
   assert.equal(rejectionFor(req({ host: 'evil.example' }), view), 401)
 })
 
+// dsh 0.2.3 authorizes a required route before dispatch and hands the admitted
+// Peer to the handler, so this fence must accept that decision instead of asking
+// the connection service again. The repeat read is not merely redundant there: it
+// runs under this plugin's own context, which injects `llm` and not
+// `connection`, so the service proxy throws and every settings request turns
+// into 503 admission unavailable.
+check('the Peer the Host admitted decides a required route', () => {
+  const legacy = connectionAdmissionView(() => ({}))
+  const request = req({ host: 'localhost' })
+  const owner = { principal: { kind: 'owner' }, signal: new AbortController().signal }
+  assert.equal(rejectionFor(request, legacy, undefined, owner), undefined)
+  assert.equal(rejectionFor(request, legacy, undefined, { ...owner, signal: AbortSignal.abort() }), 403)
+  assert.equal(rejectionFor(request, legacy, undefined, { ...owner, principal: { kind: 'guest' } }), 403)
+  // A Host that supplies no Peer keeps the connection-service fence.
+  assert.equal(rejectionFor(request, legacy), 503)
+})
+
 if (failures === 0) console.log('trust-test: OK')
 else { console.error(`trust-test: ${failures} failure(s)`); process.exit(1) }
