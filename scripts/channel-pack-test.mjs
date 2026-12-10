@@ -405,6 +405,38 @@ async function verifySourceRegressions({ ctx, adapters, call, creds }) {
     console.log(`ok  source ${provider}: real host invariant/assembler, whitespace stop/tools/reasoning and preserved prose`)
   }
 
+  // TRAE conversation device identity: upstream validates the
+  // (X-Device-Type, X-Device-Id) pair and rejects non-numeric ids on the macos
+  // branch with an in-stream 4011. The credential's device_id is a 32-hex
+  // check-in id, so the conversation header must be derived as pure digits.
+  const traeProtocol = await import('../vendor/channel-pack/src/trae.ts')
+  const { TRAE: traeProduct } = await import('../vendor/channel-pack/src/trae-product.ts')
+  const traeCredential = uid => ({
+    access_token: 'access', refresh_token: 'refresh', uid,
+    machine_id: 'a'.repeat(32), device_id: 'b'.repeat(32),
+  })
+  const deviceHeader = uid => traeProtocol.traeSOLOHeaders(traeCredential(uid), traeProduct, true)['X-Device-Id']
+  const first = deviceHeader('1448516659721451')
+  assert.match(first, /^\d{16}$/, 'trae: conversation X-Device-Id is 16 digits')
+  assert.notEqual(first, 'b'.repeat(32), 'trae: conversation X-Device-Id is not the check-in hex32')
+  assert.equal(deviceHeader('1448516659721451'), first, 'trae: derived id is stable per account')
+  assert.notEqual(deviceHeader('832802597908640'), first, 'trae: derived id differs across accounts')
+  // uid is absent on a few historical credentials: fall back to the stored
+  // device_id as the seed instead of dropping the header or emitting hex.
+  const fallbackSeed = { ...traeCredential(''), uid: '', device_id: 'c'.repeat(32) }
+  const fallback = traeProtocol.traeSOLOHeaders(fallbackSeed, traeProduct, true)['X-Device-Id']
+  assert.match(fallback, /^\d{16}$/, 'trae: missing uid falls back to derived digits')
+  assert.equal(traeProtocol.traeSOLOHeaders(fallbackSeed, traeProduct, true)['X-Device-Id'], fallback,
+    'trae: the fallback seed is deterministic too')
+  const noUid = { ...traeCredential('x'), uid: '', device_id: '' }
+  assert.equal(traeProtocol.traeSOLOHeaders(noUid, traeProduct, true)['X-Device-Id'], undefined,
+    'trae: no uid and no device_id sends no X-Device-Id')
+  // The check-in lane keeps its own 15-digit identity and must not follow the
+  // conversation format: both lanes are validated separately upstream.
+  const checkin = traeProtocol.traeCheckinHeaders(traeCredential('1448516659721451'), traeProduct, '1448516659721451')
+  assert.match(checkin['X-Device-Id'], /^\d{15}$/, 'trae: check-in X-Device-Id stays 15 digits')
+  console.log('ok  source trae: conversation device id is derived 16-digit digits, check-in keeps 15')
+
   const { RaccoonAdapter } = await import('../vendor/channel-pack/src/raccoon-adapter.ts')
   const { LoomyAdapter } = await import('../vendor/channel-pack/src/loomy-adapter.ts')
   const { nextUtc8DayStartMs } = await import('../vendor/channel-pack/src/model-queue.ts')
@@ -477,11 +509,18 @@ async function verifySourceRegressions({ ctx, adapters, call, creds }) {
   const originalFetch = globalThis.fetch
   const added = []
   try {
-    for (const provider of ['raccoon', 'qoder', 'qodercn', 'loomy']) {
+    // trae 也在名单里：它把上游的流内 4011 记成 1 小时的模型级限流，
+    // 全部账号被标记时会退到不存在的 `TRAE_ACCESS_TOKEN`，最终报成
+    // 「no usable credential; log in first」——必须在这里证明它报的是限流。
+    for (const provider of ['raccoon', 'qoder', 'qodercn', 'loomy', 'trae']) {
       for (const id of ['a', 'b']) {
         const accountId = `audit-${provider}-${id}`, ref = `AUDIT_${provider}_${id}`
         added.push({ accountId, ref })
-        creds.set(ref, { value: JSON.stringify(credential(id)) })
+        // TRAE 的凭据形状与其它渠道不同（对话头要从 uid 派生设备号），
+        // 故单独构造；三个身份字段都给足，避免走空 uid 的回退分支。
+        creds.set(ref, { value: JSON.stringify(provider === 'trae'
+          ? { ...traeCredential(id), access_token: `trae-${id}`, refresh_token: `refresh-${id}` }
+          : credential(id)) })
         await ctx.accountPool.addAccount({
           id: accountId, provider, nickname: id, credentialRef: ref, enabled: true, refreshable: true, createdAt: 1,
           modelRateLimits: { [options.model]: Date.now() + 3600000 },
@@ -519,7 +558,7 @@ async function verifySourceRegressions({ ctx, adapters, call, creds }) {
     await collect(adapters.get('raccoon').stream({ ...options, provider: 'raccoon' }))
     assert.deepEqual(refreshes, ['refresh-b'], 'expired credentials refresh B before sending')
     assert.deepEqual(sends, ['Bearer b-new'])
-    console.log('ok  source wiring: qoder/qodercn/raccoon/loomy quota is not missing credentials; expiry and 401 refresh target B')
+    console.log('ok  source wiring: qoder/qodercn/raccoon/loomy/trae quota is not missing credentials; expiry and 401 refresh target B')
     await ctx.accountPool.clearModelRateLimits('audit-loomy-a')
     await ctx.accountPool.clearModelRateLimits('audit-loomy-b')
     await ctx.accountPool.setPermanentLocked('loomy', true)

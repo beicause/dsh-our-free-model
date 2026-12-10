@@ -40207,9 +40207,8 @@ function traeSOLOHeaders(credential, product, stream, machineIdGeneration = 0) {
   if (credential.machine_id.length > 0) {
     headers["X-Machine-Id"] = deriveRotatingMachineId(credential.machine_id, machineIdGeneration);
   }
-  if (credential.device_id.length > 0) {
-    headers["X-Device-Id"] = credential.device_id;
-  }
+  const deviceId = traeConversationDeviceId(credential);
+  if (deviceId.length > 0) headers["X-Device-Id"] = deviceId;
   return headers;
 }
 function traeCheckinHeaders(credential, product, userId) {
@@ -40241,6 +40240,12 @@ function traeCheckinHeaders(credential, product, userId) {
     "Sec-Fetch-Mode": "no-cors",
     "Sec-Fetch-Site": "none"
   };
+}
+function traeConversationDeviceId(credential) {
+  const uid = typeof credential.uid === "string" ? credential.uid.trim() : "";
+  if (uid.length > 0) return seededDigits(16, uid, "chatdev");
+  const deviceId = typeof credential.device_id === "string" ? credential.device_id.trim() : "";
+  return deviceId.length > 0 ? seededDigits(16, deviceId, "chatdev") : "";
 }
 function deriveDeviceId15(userId) {
   return seededDigits(15, userId, "devid");
@@ -68845,6 +68850,7 @@ function apply(ctx, config = {}) {
         reportLedgerAccount(TRAE.id, available2.entry.id);
         return available2.credential;
       }
+      throwIfAllAccountsRateLimited(TRAE, modelId);
       const resolved = await ctx.credentials.resolve(credentialRef16(TRAE.defaultCredentialRef));
       if (!resolved) return void 0;
       try {

@@ -861,6 +861,11 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
         reportLedgerAccount(TRAE.id, available.entry.id)
         return available.credential as TraeCredential
       }
+      // 退到单凭据 ref 之前先证明失败原因：TRAE 把上游的流内 4011 记成
+      // 1 小时模型级限流，全部账号都被标记时这里会拿到 null，最终降级成
+      // 「no usable credential; log in first」——而凭据其实是好的、账号也启用着。
+      // 有标记就报带解禁时刻的限流错误，别把用户指去重新登录。
+      throwIfAllAccountsRateLimited(TRAE, modelId)
       const resolved = await ctx.credentials.resolve(credentialRef(TRAE.defaultCredentialRef))
       if (!resolved) return undefined
       try {

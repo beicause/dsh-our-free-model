@@ -25,8 +25,9 @@
  *
  * ## 与现有 provider 的关键差异
  *
- * - **凭据带机器指纹**：`machine_id` / `device_id` 必须持久化，每次对话请求必须携带，
- *   且 `device_id` 签到不能共用（同一天两个账号共用同一 device_id 会被"该设备已签到"拦截）。
+ * - **凭据带机器指纹**：`machine_id` 必须持久化并在每次对话请求携带；`device_id`
+ *   同样持久化，但只用于签到链路 —— 对话的 `X-Device-Id` 是由 uid 确定性派生的
+ *   纯数字（见 {@link traeConversationDeviceId}），两者格式不同，不可混用。
  * - **载荷必须转换**：OpenAI 的 `{model, messages, tools, tool_choice, stream}` 需要
  *   映射为 SOLO 格式（`function`, `config_name` 等字段），不能透传。
  * - **model 映射到 config_name**：并非直接用 model 值，需查远端模型列表做映射。
@@ -81,9 +82,11 @@ export const TRAE_LOGIN_TIMEOUT_MS = 10 * 60 * 1000
  *
  * - `machine_id`：32 位 hex 字符串（设备指纹），登录时生成，**不可每次重新生成**。
  *   上传端按 `machine_id` 标识设备，换机器需要重新登录。
- * - `device_id`：16 位纯数字（签到设备号），登录时生成。同一天内两个账号
- *   共用同一 device_id 会让签到互斥（第二个账号报已签到）。
- *   因此每个账号必须有自己的 device_id。
+ * - `device_id`：登录时生成并持久化的 32 hex（`openssl rand -hex 16`，与
+ *   `machine_id` 同格式）。它随登录 URL 下发，并被**签到**链路直接用作
+ *   `X-Device-Id`；同一天内两个账号共用会让签到互斥（第二个账号报已签到），
+ *   故每个账号必须有自己的值。**对话**链路的 `X-Device-Id` 不是它，见
+ *   {@link traeConversationDeviceId}。
  * - `refresh_token`：ExchangeToken 每次返回会轮换，续期后必须回写。
  */
 export interface TraeCredential {
@@ -140,10 +143,14 @@ export interface TraeCredential {
    */
   machine_id: string
   /**
-   * 签到设备号（16 位纯数字）。
+   * 签到设备号（32 hex，`openssl rand -hex 16`）。
    *
-   * 每个账号必须互不相同。Go 端 `deviceid.go` 用 `crypto/rand` 生成。
-   * 登录时生成并持久化，签到接口需要它（空值会报 9004）。
+   * 每个账号必须互不相同 —— 同一天两个账号共用会被「该设备已签到」拦截。
+   * 登录时由 {@link generateDeviceId} 生成并持久化，签到接口需要它（空值会报 9004）。
+   *
+   * ⚠️ **不是**对话链路的 `X-Device-Id`：那边要 16 位纯数字，由
+   * {@link traeConversationDeviceId} 从 uid 派生。两者格式不同，混用会被上游以
+   * 流内 `code=4011` 拒绝（2026-12-10 起，见该函数说明）。
    */
   device_id: string
   /** 域名（如 `trae.cn`）。 */
@@ -197,6 +204,10 @@ export function isTraeRefreshable(credential: TraeCredential): boolean {
  * 注意有多处设置相同的 token 值（Authorization / X-Cloudide-Token / X-Ide-Token），
  * 实测缺任一个都可能被上游拒绝。
  *
+ * `X-Device-Id` **不取凭据里的 `device_id`**（那是签到链路的 hex32），而由
+ * {@link traeConversationDeviceId} 派生；两者格式不同，混用会被上游拒绝，
+ * 理由与实测记录见该函数的说明。
+ *
  * @param machineIdGeneration 机器指纹轮换代次（**默认 0 = 不轮换**）。
  *   仅当显式启用 `DSH_TRAE_ROTATE_MACHINE_ID=1` 时应为非 0，见
  *   {@link deriveRotatingMachineId} 对取舍的说明。
@@ -229,9 +240,8 @@ export function traeSOLOHeaders(
   if (credential.machine_id.length > 0) {
     headers['X-Machine-Id'] = deriveRotatingMachineId(credential.machine_id, machineIdGeneration)
   }
-  if (credential.device_id.length > 0) {
-    headers['X-Device-Id'] = credential.device_id
-  }
+  const deviceId = traeConversationDeviceId(credential)
+  if (deviceId.length > 0) headers['X-Device-Id'] = deviceId
   return headers
 }
 
@@ -311,6 +321,43 @@ export function traeCheckinHeaders(
     'Sec-Fetch-Mode': 'no-cors',
     'Sec-Fetch-Site': 'none',
   }
+}
+
+// ── 对话设备身份 ──
+
+/**
+ * 对话链路（`llm_utils_chat` / 模型目录）的 `X-Device-Id` 取值。
+ *
+ * ## 为什么不能直接用凭据里的 `device_id`
+ *
+ * 凭据 `device_id` 是登录时 `openssl rand -hex 16` 生成的 **32 hex**，对签到链路
+ * 有效。上游对 `(X-Device-Type, X-Device-Id)` 组合做格式校验，`macos` 分支要求
+ * 纯数字：2026-12-10 起 32 hex 一律被拒（HTTP 200 + 流内 `event:error`
+ * `code=4011`），而在此之前两个月内约 3 万次同样形态的请求全部成功。
+ *
+ * ## 取值口径
+ *
+ * 官方客户端发出的就是 16 位纯数字（实测 Linux 客户端
+ * `x-device-id: 3735500855713611`）。这里按 uid 确定性派生 16 位数字：同一账号
+ * 每次都是同一台「设备」，无需持久化新字段，也不会因换值触发设备风控。
+ * salt 取 `chatdev` 而非签到的 `devid`，使对话与签到两条链路各有一套设备身份，
+ * 互不牵连（签到的 15 位仍由 {@link deriveDeviceId15} 提供）。
+ *
+ * 实测（2026-12-10，直连 `llm_utils_chat` + `X-Device-Type: macos`）：32 hex →
+ * 4011；16 位纯数字 → 正常出流。同日 `X-Device-Type: linux` 分支对
+ * `X-Device-Id` 完全不校验（hex32 / 非数字 / 空 / 缺失四例均出流）—— 那是上游
+ * 尚未收紧的分支，不能依赖；故仍按协议补齐数字形态，而不是切到 linux 绕过校验。
+ *
+ * @param credential 至少带 `uid` 的凭据；`uid` 为空时退回用 `device_id` 作种子
+ *   （同样确定性）。两者皆空返回空串，调用方据此不发送该头。
+ */
+export function traeConversationDeviceId(
+  credential: Pick<TraeCredential, 'uid' | 'device_id'>,
+): string {
+  const uid = typeof credential.uid === 'string' ? credential.uid.trim() : ''
+  if (uid.length > 0) return seededDigits(16, uid, 'chatdev')
+  const deviceId = typeof credential.device_id === 'string' ? credential.device_id.trim() : ''
+  return deviceId.length > 0 ? seededDigits(16, deviceId, 'chatdev') : ''
 }
 
 // ── 签到设备身份确定性派生（对齐 trae-mate `device_map.rs`）──
@@ -1308,9 +1355,9 @@ export function generateMachineId(): string {
  * 对齐 `login.sh:34`：`DEVICE_ID="$(openssl rand -hex 16)"` —— **hex32**，
  * 与 `machine_id` 同格式。
  *
- * ⚠️ 早期实现错误地生成了「16 位纯数字」（那是 CodeBuddy 的签到设备号格式），
- * 与 TRAE 协议不符：该值会随登录 URL 的 `device_id` / `x_device_id` 一起下发，
- * 也会写进凭据并用于签到请求的 `X-Device-Id` 头。
+ * 该值随登录 URL 的 `device_id` / `x_device_id` 一起下发，写进凭据后供签到
+ * 请求的 `X-Device-Id` 使用。**不要**把它当作对话链路的设备号：对话那边要求
+ * 纯数字，由 {@link traeConversationDeviceId} 单独派生（见该函数说明）。
  *
  * 每个账号必须互不相同 —— 同一天两个账号共用会被「该设备已签到」拦截。
  */
