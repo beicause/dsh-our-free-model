@@ -74,12 +74,16 @@ try {
     check(`${name}: parameters`, JSON.stringify(pack.parameters), JSON.stringify(lane.parameters))
   }
 
-  console.log('\n=== 3. the User-Agent is the same canonical v2 token ===')
-  check('the lane sends the v2 token', up.CLIENT_UA, 'opencode/latest/2.0.26/cli')
-  check('the pack defaults to the same token', product.OPENCODE.defaultUserAgent, up.CLIENT_UA)
+  console.log('\n=== 3. the User-Agent is the canonical v2 shape on both sides ===')
+  // Both copies must be a bare `opencode/latest/<2.x>/cli` token. The lane pins
+  // the official 2.2.3 client; the vendored pack pins its own older 2.0.26 —
+  // the two may drift in version, never in shape.
+  const v2Shape = token => /^opencode\/latest\/2\.\d+\.\d+\/cli$/.test(token)
+  check('the lane sends a v2 token', v2Shape(up.CLIENT_UA), true)
+  check('the pack defaults to a v2 token', v2Shape(product.OPENCODE.defaultUserAgent), true)
   check('a detected v1 install version is refused', identity.opencodeUserAgentForVersion('1.18.31'), undefined)
   check('a detected v2 install version becomes the v2 shape', identity.opencodeUserAgentForVersion('2.0.29'), 'opencode/latest/2.0.29/cli')
-  check('an arbitrary UA override falls back to the token', identity.opencodeUserAgent('opencode/1.18.31'), up.CLIENT_UA)
+  check('an arbitrary UA override falls back to the pack token', identity.opencodeUserAgent('opencode/1.18.31'), product.OPENCODE.defaultUserAgent)
   check('a v2 override passes through', identity.opencodeUserAgent('opencode/latest/2.0.29/desktop'), 'opencode/latest/2.0.29/desktop')
 
   console.log('\n=== 4. the header sets agree, and neither sends the v1 request header ===')

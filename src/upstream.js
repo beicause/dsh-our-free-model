@@ -21,7 +21,7 @@
  *
  * | 项 | v1（旧） | v2（现在） |
  * |---|---|---|
- * | User-Agent | `opencode/1.18.31` | `opencode/latest/2.0.26/cli` |
+ * | User-Agent | `opencode/1.18.31` | `opencode/latest/2.2.3/cli`（对齐官方 2.2.3 出站字节，见下） |
  * | 请求头 | 带 `x-opencode-request` | **不带**（v1 专用头，带了即 403）；另加 `x-session-affinity` / `x-session-id` |
  * | 工具闸门 | `bash`/`glob`/`grep`/`read` 四个名字，各带至少一个 property | **`read` 与 `shell` 两个名字，且 description 与参数 schema 必须与官方客户端逐字一致** |
  * | `tool_choice` | 无工具时补 `none` | **`none` 即 403**，绝不下发 |
@@ -66,8 +66,12 @@ export const UPSTREAM_BASE = process.env.OUR_FREE_MODEL_BASE ?? 'https://opencod
  * ⚠️ 这个值**必须原样单独发出**：v2 的校验是整串匹配，任何前缀/后缀
  * （包括本插件的归属 UA）都会让它不再是「一个 v2 客户端」。归属因此只保留在
  * 其余车道（channel pack / EAC / Kilo），本车道发官方那一串。
+ *
+ * 2026-11-07 对齐官方 2.2.3 出站字节（issue #708 抓包）：版本号由 2.0.26 升到
+ * 2.2.3；每个请求另带新生成的 `traceparent` / `b3`，`accept` 默认通配，
+ * `x-opencode-project` 默认按会话稳定派生（见 {@link gatewayHeaders}）。
  */
-export const CLIENT_UA = 'opencode/latest/2.0.26/cli'
+export const CLIENT_UA = 'opencode/latest/2.2.3/cli'
 const MAX_SESSION_LENGTH = 256
 const MAX_TOOL_NAME_LEN = 128
 const BASE62 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
@@ -331,7 +335,41 @@ export function wireFor(modelId) {
  * - **不带 `x-opencode-request`** —— 那是 v1 专用头，v2 收到就回 403；
  * - `x-opencode-client: cli` 与官方 CLI 一致。
  */
-export function gatewayHeaders({ session, stream, accept }) {
+/**
+ * A 40-hex project id from a caller project signal, matching the official
+ * client's `projectID`: the shared `global` bucket and a bare 40-hex id pass
+ * through verbatim; anything else is hashed deterministically.
+ */
+export function projectID(project) {
+  if (project === 'global' || /^[0-9a-f]{40}$/.test(String(project))) return project
+  return crypto.createHash('sha256').update(`opencode-project\0${project}`).digest('hex').slice(0, 40)
+}
+
+/**
+ * The stable project id for one conversation: deriving it from the session id
+ * keeps one conversation's retries, continuations and refreshes in one quota
+ * bucket instead of scattering them across per-request identities.
+ */
+export function stableProjectID(session) {
+  return projectID(String(session ?? ''))
+}
+
+/**
+ * One W3C Trace Context pair (`traceparent` + `b3`) for one request, fresh
+ * ids per request, sampled, with both spellings sharing the trace/span ids.
+ */
+export function traceHeaders() {
+  const entropy = crypto.randomBytes(32).toString('hex')
+  const trace = entropy.slice(0, 32)
+  const span = entropy.slice(32, 48)
+  const parent = entropy.slice(48)
+  return {
+    'traceparent': `00-${trace}-${span}-01`,
+    'b3': `${trace}-${span}-1-${parent}`,
+  }
+}
+
+export function gatewayHeaders({ session, project, accept } = {}) {
   const headers = {
     'content-type': 'application/json',
     'authorization': 'Bearer public',
@@ -341,9 +379,10 @@ export function gatewayHeaders({ session, stream, accept }) {
     'x-opencode-session-id': session,
     'x-session-affinity': session,
     'x-session-id': session,
-    'x-opencode-project': 'global',
-    'accept': accept ?? (stream ? 'text/event-stream' : '*/*'),
+    'x-opencode-project': project === null || project === undefined ? stableProjectID(session) : projectID(project),
+    ...traceHeaders(),
   }
+  if (accept !== null) headers.accept = accept ?? '*/*'
   return headers
 }
 
@@ -530,6 +569,43 @@ const FREE_LANE_TOOL_ALIASES = Object.freeze({
 })
 
 /**
+ * The request shapes the free tier reads as a conversation-title generator
+ * (`title.IsTitleRequest`, opencode2api v1.4.7): no tools declared, one to
+ * three turns, no assistant/tool/function turn, and a title marker in the
+ * system or leading text.
+ *
+ * The reference stopped shaping these bodies in v1.4.7 with a measured reason:
+ * the free tier answers an agent-shaped tool list on a toolless title call
+ * with 403/429. A title request ships as the caller wrote it — no environment
+ * injection, no tool append, no renames.
+ */
+const TITLE_MARKERS = /generate a title|write a title|create a title|come up with a title|title (?:for|of) (?:this|the) (?:conversation|chat|session|exchange|request)|conversation title|summarize (?:this|the) conversation/i
+
+export function isTitleRequest(body, style) {
+  if (!body || typeof body !== 'object') return false
+  if ((Array.isArray(body.tools) && body.tools.length > 0) || (Array.isArray(body.functions) && body.functions.length > 0)) return false
+  if (body.tool_choice !== undefined) return false
+  const flat = style === true
+  const claude = style === 'claude'
+  const textOf = value => typeof value === 'string' ? value
+    : Array.isArray(value) ? value.map(part => part?.text ?? '').join('\n') : ''
+  let turns
+  let leading = ''
+  if (flat) {
+    turns = (Array.isArray(body.input) ? body.input : []).filter(item => item !== null && typeof item === 'object' && typeof item.role === 'string')
+    leading = textOf(body.instructions)
+  } else {
+    turns = (Array.isArray(body.messages) ? body.messages : []).filter(message => message !== null && typeof message === 'object')
+    leading = claude ? textOf(body.system) : ''
+  }
+  if (turns.length === 0 || turns.length > 3) return false
+  for (const turn of turns) {
+    if (!['user', 'system', 'developer'].includes(String(turn.role ?? ''))) return false
+  }
+  return TITLE_MARKERS.test(`${leading}\n${turns.map(turn => textOf(turn.content)).join('\n')}`)
+}
+
+/**
  * Satisfy the v2 free-tier fingerprint gate on `body.tools`.
  *
  * ## v2 规则（每条都对应一次 403，见模块头）
@@ -555,6 +631,9 @@ export function applyFingerprint(body, style) {
   const claude = style === 'claude'
   const shape = { claude, flat }
   const map = new Map()
+  // Title requests ship unshaped: an agent-shaped tool list on a toolless
+  // title call is a 403/429 the reference measured (see isTitleRequest).
+  if (isTitleRequest(body, style)) return map
   const tools = Array.isArray(body.tools) ? body.tools : []
   const taken = new Set(tools.map(toolNameOf).filter(name => name !== ''))
   // 两个集合分工不同：`seen` 只用于「同名重复留第一个」（含被改名的那个名字），

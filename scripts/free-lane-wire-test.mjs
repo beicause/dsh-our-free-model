@@ -72,8 +72,23 @@ console.log('\n=== 2. the four v2 session headers, and no v1-only request header
   check('session id repeats it', headers['x-session-id'], session)
   // v1 sent `x-opencode-request`; v2 answers that header with 403 FreeTierError.
   check('no x-opencode-request', 'x-opencode-request' in headers, false)
-  check('the User-Agent is the canonical v2 token', headers['user-agent'], 'opencode/latest/2.0.26/cli')
-  check('streaming accept', headers.accept, 'text/event-stream')
+  check('the User-Agent is the canonical v2 token', headers['user-agent'], 'opencode/latest/2.2.3/cli')
+  // The official 2.2.3 client answers with its fetch stack's wildcard accept;
+  // the earlier capture that omitted accept described the reference's Go client.
+  check('the v2 lane answers with the official wildcard accept', headers.accept, '*/*')
+  check('an explicit accept override still ships', up.gatewayHeaders({ session, accept: 'application/json' }).accept, 'application/json')
+  check('accept can be omitted explicitly', 'accept' in up.gatewayHeaders({ session, accept: null }), false)
+  // The official client carries a W3C trace pair on every request; the pair is
+  // fresh per request, and both spellings share one trace/span id pair.
+  const trace = headers.traceparent
+  check('traceparent rides every request', /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/.test(trace), true)
+  check('b3 carries the same ids', headers.b3, `${trace.slice(3, 35)}-${trace.slice(36, 52)}-1-${headers.b3.split('-')[3]}`)
+  check('the next request mints a fresh trace', up.gatewayHeaders({ session, stream: true }).traceparent !== trace, true)
+  const project = headers['x-opencode-project']
+  check('the project id is a bare 40-hex id', /^[0-9a-f]{40}$/.test(project), true)
+  check('a second request keeps the conversation project stable', up.gatewayHeaders({ session, stream: true })['x-opencode-project'] === project, true)
+  check('a different session derives a different project', up.gatewayHeaders({ session: `${session}x` })['x-opencode-project'] !== project, true)
+  check('a caller project of global passes through', up.gatewayHeaders({ session, project: 'global' })['x-opencode-project'], 'global')
 }
 
 console.log('\n=== 3. the session id must carry the descending encoding the gate accepts ===')

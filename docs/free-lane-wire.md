@@ -55,7 +55,7 @@ vendored 的 `vendor/channel-pack/src/opencode*.ts`）保持同一套形状。
 
 | 项目 | v1（旧） | v2（现在） |
 | --- | --- | --- |
-| User-Agent | `opencode/1.18.31` | **`opencode/latest/2.0.26/cli`**（`opencode/<channel>/<version>/<client>`，major ≥ 2；整串匹配，任何前后缀都不再算 v2 客户端） |
+| User-Agent | `opencode/1.18.31` | **`opencode/latest/2.2.3/cli`**（`opencode/<channel>/<version>/<client>`，major ≥ 2；整串匹配，任何前后缀都不再算 v2 客户端） |
 | 请求头 | 带 `x-opencode-request` | **不带**（v1 专用头，带了即 403）；改带 `x-session-affinity` / `x-session-id`，与 `x-opencode-session` / `x-opencode-session-id` 四个同值 |
 | 工具闸门 | `bash`/`glob`/`grep`/`read` 四个名字，各带至少一个 property | **`read` 与 `shell` 两个名字，且 description 与参数 schema 必须与官方客户端逐字一致** |
 | `tool_choice` | 无工具时补 `none` 压住诱饵 | **`none` 即 403**，绝不下发；只有 Responses 线补官方的 `auto` |
@@ -78,9 +78,19 @@ vendored 的 `vendor/channel-pack/src/opencode*.ts`）保持同一套形状。
 
 ## 修正
 
+- 2026-11-07 对齐官方 2.2.3 出站字节（issue #708 抓包）：`CLIENT_UA` 升到
+  `opencode/latest/2.2.3/cli`；每个请求带新生成的 `traceparent` / `b3`（同一对
+  trace/span id，sampled）；`accept` 默认发 fetch 栈的通配 `*/*`（显式覆盖才变，
+  `accept: null` 省略）；`x-opencode-project` 由会话 id 稳定派生（40 位 hex，
+  同一会话的续写与重试落进同一配额桶，`project: 'global'` 等显式值仍原样通过）。
+  标题请求（无工具、`tool_choice` 未设、1–3 轮且只有 user/system/developer 角色、
+  正文命中标题标记）不再整形：不注入环境上下文、不追加工具、不改名。
+
 - `CLIENT_UA` → v2 串；`http.js` 的 `userAgentWith()` 不再拼接归属 UA
   （v2 整串匹配，拼接串不再是 v2 客户端）。归属仍保留在其余车道。
-- `gatewayHeaders()`：去掉 `x-opencode-request`，补 `x-session-affinity` / `x-session-id`。
+- `gatewayHeaders()`：去掉 `x-opencode-request`，补 `x-session-affinity` / `x-session-id`；
+  2026-11-07 起再加 `traceparent` / `b3`，`accept` 默认 `*/*`，`x-opencode-project`
+  默认由会话派生。
 - `applyFingerprint()`：重写为 v2 —— 注入官方 `read`/`shell` 定义（逐字），调用方
   同名但定义不同的工具改名成 `<name>_client[N]` 并在响应侧还原，历史里的同名调用
   一起改名，注入后补一句「别调它们」的系统提示，并兜底清除 `tool_choice: 'none'`。
@@ -97,4 +107,3 @@ vendored 的 `vendor/channel-pack/src/opencode*.ts`）保持同一套形状。
 `scripts/opencode-parity-test.mjs`（`src/` 与 channel pack 两侧的指纹一致性 ——
 名字、定义逐字、UA、头集、别名、`tool_choice`、档位收敛）。三者都在
 `npm run test:contributor` 内。
-

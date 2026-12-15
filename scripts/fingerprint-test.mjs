@@ -157,5 +157,41 @@ console.log('\n=== 9. the injected definitions are byte-for-byte the official on
   check('the two names are the gate set', [...FINGERPRINT_TOOLS], ['read', 'shell'])
 }
 
+console.log('\n=== 10. title requests ship unshaped (v1.4.7) ===')
+{
+  const title = {
+    messages: [
+      { role: 'system', content: 'You generate conversation titles.' },
+      { role: 'user', content: 'Generate a title for this conversation: help me fix a build' },
+    ],
+  }
+  const before = JSON.stringify(title)
+  const marker = applyFingerprint(title, false)
+  check('a title request is left untouched', JSON.stringify(title), before)
+  check('…and renames nothing', marker.size, 0)
+
+  const claudeTitle = { system: 'Write a title for the chat.', messages: [{ role: 'user', content: 'hello' }] }
+  const claudeBefore = JSON.stringify(claudeTitle)
+  check('a Messages title request is left untouched', applyFingerprint(claudeTitle, 'claude').size, 0)
+  check('…and its body is unchanged', JSON.stringify(claudeTitle), claudeBefore)
+
+  const flatTitle = { instructions: 'Create a title for this conversation', input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] }] }
+  const flatBefore = JSON.stringify(flatTitle)
+  check('a Responses title request is left untouched', applyFingerprint(flatTitle, true).size, 0)
+  check('…and its body is unchanged', JSON.stringify(flatTitle), flatBefore)
+
+  const chat = { messages: [{ role: 'user', content: 'Generate a title for this conversation: hello' }], tools: [chatTool('read')] }
+  applyFingerprint(chat, false)
+  check('a title-shaped body with tools is still shaped', declared(chat).includes('read') && declared(chat).includes('shell'), true)
+
+  const withChoice = { messages: [{ role: 'user', content: 'Generate a title for this conversation: hello' }], tool_choice: 'auto' }
+  applyFingerprint(withChoice, false)
+  check('a title-shaped body with tool_choice is still shaped', declared(withChoice).includes('shell'), true)
+
+  const plain = { messages: [{ role: 'user', content: 'hello' }] }
+  applyFingerprint(plain, false)
+  check('a plain toolless turn is still shaped', declared(plain), ['read', 'shell'])
+}
+
 console.log(failures === 0 ? '\nall fingerprint checks passed' : `\n${failures} fingerprint check(s) failed`)
 process.exitCode = failures === 0 ? 0 : 1
