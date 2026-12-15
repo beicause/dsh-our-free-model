@@ -5,7 +5,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { CLIENT_UA } from '../src/upstream.js'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ofm-standalone-'))
@@ -82,6 +81,8 @@ const base = `http://127.0.0.1:${upstream.address().port}`
 process.env.OUR_FREE_MODEL_BASE = base
 process.env.OUR_FREE_MODEL_KILO_BASE = base
 
+// Imported only after OUR_FREE_MODEL_BASE is set: upstream.js freezes its base URL at module load.
+const { CLIENT_UA } = await import('../src/upstream.js')
 const { startStandalone, resolveStandaloneDataDir } = await import('../packages/standalone/service.mjs')
 const { createRuntimeStores } = await import('../src/core/runtime.js')
 let failures = 0
