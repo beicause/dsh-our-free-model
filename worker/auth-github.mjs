@@ -27,6 +27,13 @@
  * login survives a gateway restart: the plugin collects the token by polling,
  * and a restart between callback and poll must not strand the flow.
  *
+ * The link is not a secret (#1115): it travels in the browser's plain-http
+ * first hop and in the callback's readable `state`. So the plugin's pinned
+ * HTTPS pre-registration may bind it to `x-ofm-login-challenge` =
+ * base64url(sha256(verifier)), and poll/ack must then present
+ * `x-ofm-login-verifier`. Links registered without one (older plugins) keep
+ * link-only collection.
+ *
  * Enforcement is `REQUIRE_USER_TOKEN=1`. With the flag off the gate is a
  * compatibility window: tokens are accepted and tracked, nothing is refused.
  * Flipping the flag is the whole cutover — no code change, one restart.
@@ -113,6 +120,13 @@ const STATE_TTL_MS = 10 * 60_000
 const PENDING_TTL_MS = 15 * 60_000
 /** A "not starred yet" page keeps this ticket so "recheck" needs no new OAuth. */
 const TICKET_TTL_MS = 30 * 60_000
+/** base64url(sha256(verifier)) per RFC 7636 S256, and the verifier alphabet. */
+const CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{43}$/
+const VERIFIER_PATTERN = /^[A-Za-z0-9._~-]{43,128}$/
+/** A link stays bound to its first challenge for longer than any row that can
+ * be re-created for it (state, pending, ticket), so a deleted row never comes
+ * back unbound or under someone else's challenge. */
+const BINDING_TTL_MS = 2 * 60 * 60_000
 const STORE_VERSION = 1
 const AUTH_RATE_PER_MINUTE = 30
 
@@ -189,7 +203,7 @@ export function createAuthGate(env = {}, options = {}) {
   const stateKey = crypto.createHash('sha256').update(`ofm-eac-auth-state\0${keyMaterial}`, 'utf8').digest()
 
   /** @type {{version: number, users: Record<string, object>, pending: Record<string, object>}} */
-  let store = { version: STORE_VERSION, users: {}, pending: {} }
+  let store = { version: STORE_VERSION, users: {}, pending: {}, bindings: {} }
   /** token sha256 → github id; rebuilt on load and on every mutation. */
   let tokenIndex = new Map()
   /** ticket id → {link, login, gh, exp} for the "starred now?" recheck page. */
@@ -214,6 +228,7 @@ export function createAuthGate(env = {}, options = {}) {
           // Pre-2026-10 stores have no pending section; a lost poll window from
           // that era simply answers "expired" and the user logs in again.
           pending: parsed.pending !== null && typeof parsed.pending === 'object' && !Array.isArray(parsed.pending) ? parsed.pending : {},
+          bindings: parsed.bindings !== null && typeof parsed.bindings === 'object' && !Array.isArray(parsed.bindings) ? parsed.bindings : {},
         }
       }
     } catch { /* absent is the normal first boot; unreadable keeps the empty store */ }
@@ -468,8 +483,10 @@ export function createAuthGate(env = {}, options = {}) {
   function sweepPending(persist = true) {
     const t = now()
     let dropped = false
-    for (const [link, entry] of Object.entries(store.pending)) {
-      if ((entry?.exp ?? 0) < t) { delete store.pending[link]; dropped = true }
+    for (const section of [store.pending, store.bindings]) {
+      for (const [id, entry] of Object.entries(section)) {
+        if ((entry?.exp ?? 0) < t) { delete section[id]; dropped = true }
+      }
     }
     if (dropped && persist) save()
     return dropped
@@ -487,6 +504,16 @@ export function createAuthGate(env = {}, options = {}) {
     const { token, ...rest } = entry
     store.pending[link] = { ...rest, ...(token === undefined ? {} : { token: encryptGh(token) }), exp: now() + PENDING_TTL_MS }
     save()
+  }
+
+  /** Bound links redeem only with the verifier behind their challenge; the
+   * check never touches the entry, so a wrong guess cannot consume it. */
+  function verifierAccepted(link, req) {
+    const binding = store.bindings[link]
+    if (binding === undefined || binding.exp < now()) return true
+    const verifier = req.headers['x-ofm-login-verifier']
+    if (typeof verifier !== 'string' || !VERIFIER_PATTERN.test(verifier)) return false
+    return timingSafeEqual(crypto.createHash('sha256').update(verifier, 'utf8').digest('base64url'), binding.challenge)
   }
 
   function pendingEntry(link) {
@@ -537,6 +564,7 @@ export function createAuthGate(env = {}, options = {}) {
       // Telling the plugin apart from "not finished yet" lets it stop polling
       // instead of waiting out its full timeout on a dead link.
       if (entry === undefined) return json(res, 200, { status: 'expired' }), true
+      if (!verifierAccepted(link, req)) return json(res, 403, { error: { message: 'login verifier required' } }), true
       if (entry.status === 'waiting') return json(res, 200, { status: 'pending' }), true
       if (entry.status === 'unstarred') return json(res, 200, { status: 'unstarred', login: entry.login, repo: starRepo }), true
       const token = pendingToken(entry)
@@ -558,7 +586,7 @@ export function createAuthGate(env = {}, options = {}) {
       const token = String(req.headers['x-ofm-user'] ?? '')
       const found = lookup(token)
       const entry = pendingEntry(link)
-      if (found === null || found.user.starred !== true || (entry !== undefined && pendingToken(entry) !== token)) {
+      if (found === null || found.user.starred !== true || (entry !== undefined && pendingToken(entry) !== token) || !verifierAccepted(link, req)) {
         return json(res, 401, { error: { message: 'invalid delivery confirmation' } }), true
       }
       // Idempotent after the matching delivery has already been removed.
@@ -601,7 +629,15 @@ export function createAuthGate(env = {}, options = {}) {
       // "callback not there yet".
       // Host pre-registers this link before opening the browser. Reopening the
       // URL must not erase a completed callback or extend the pending window.
-      if (pendingEntry(link) === undefined) rememberPending(link, { status: 'waiting' })
+      // Only the Host's pinned pre-registration carries a challenge; it binds
+      // the link once and is never replaced, whoever reopens the URL later.
+      const challenge = req.headers['x-ofm-login-challenge']
+      if (challenge !== undefined && (typeof challenge !== 'string' || !CHALLENGE_PATTERN.test(challenge))) {
+        return page(res, 400, '链接无效', '<p>登录校验参数格式不正确，请回到插件设置页重新发起登录。</p>'), true
+      }
+      const fresh = pendingEntry(link) === undefined
+      if (fresh && challenge !== undefined && store.bindings[link] === undefined) store.bindings[link] = { challenge, exp: now() + BINDING_TTL_MS }
+      if (fresh) rememberPending(link, { status: 'waiting' })
       const state = signState({ link, exp: now() + STATE_TTL_MS })
       const authorize = new URL(GITHUB_AUTHORIZE)
       authorize.searchParams.set('client_id', clientId)

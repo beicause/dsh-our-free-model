@@ -310,7 +310,7 @@ console.log('ok  UI: lost cancellation acknowledgement converges; already commit
   const { callRoute, fakeContext, until } = await import('./lib/fake-kernel.mjs')
   const previous = { home: process.env.DSH_HOME, upstream: process.env.OUR_FREE_MODEL_BASE, fetch: globalThis.fetch, execFile: childProcess.execFile, laneFetch: lane.fetch }
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ofm-login-routes-'))
-  const order = [], routeDelivery = deferred()
+  const order = [], registrationUrls = [], routeDelivery = deferred()
   let ctx
   process.env.DSH_HOME = home
   process.env.OUR_FREE_MODEL_BASE = 'http://127.0.0.1:9'
@@ -322,7 +322,7 @@ console.log('ok  UI: lost cancellation acknowledgement converges; already commit
   }
   syncBuiltinESMExports()
   lane.fetch = async url => {
-    if (url.includes('/auth/github/start?')) { order.push('registered'); return new Response(null, { status: 302 }) }
+    if (url.includes('/auth/github/start?')) { order.push('registered'); registrationUrls.push(url); return new Response(null, { status: 302 }) }
     if (url.includes('/auth/poll?')) { await routeDelivery.promise; return ok({ ackRequired: true }) }
     return new Response('{"data":[]}')
   }
