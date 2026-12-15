@@ -358,54 +358,73 @@ function failOnce(res, error) {
 /**
  * Connect to `upstream` through `outlet` and return a socket ready for plain
  * http framing — already TLS-wrapped when the target is https.
+ *
+ * `tlsOptions.ca` applies to the **target** handshake only. The proxy's own
+ * https handshake in `httpConnect` stays on Node's default trust store: a
+ * caller pinning a private gateway root must not also pin the proxy's public
+ * certificate chain. `onSocket` receives each socket as it is opened so the
+ * caller can abort a dial that is still in progress.
  */
-async function openTunnel(upstream, outlet) {
+export async function openTunnel(upstream, outlet, onSocket, { ca } = {}) {
   const isTls = upstream.protocol === 'https:'
   const host = upstream.hostname
   const port = Number(upstream.port) || (isTls ? 443 : 80)
   let socket
   if (outlet.kind === 'url') {
     const proxy = outlet.url
-    if (proxy.protocol === 'http:' || proxy.protocol === 'https:') socket = await httpConnect(proxy, host, port)
-    else if (proxy.protocol === 'socks5:' || proxy.protocol === 'socks5h:') socket = await socks5Connect(proxy, host, port, proxy.protocol === 'socks5h:')
+    if (proxy.protocol === 'http:' || proxy.protocol === 'https:') socket = await httpConnect(proxy, host, port, onSocket)
+    else if (proxy.protocol === 'socks5:' || proxy.protocol === 'socks5h:') socket = await socks5Connect(proxy, host, port, proxy.protocol === 'socks5h:', onSocket)
     else throw new Error(`unsupported proxy scheme "${proxy.protocol}"`)
   } else {
-    socket = await netConnect(host, port)
+    socket = await netConnect(host, port, onSocket)
   }
   if (!isTls) return socket
   return await withTimeout(new Promise((resolve, reject) => {
     const secured = tls.connect({
       socket,
-      // An IP literal has no name to assert; the lane's hosts are names.
-      servername: net.isIP(host) === 0 ? host : undefined,
+      // `servername` is SNI, which an IP literal must not send. It is also the
+      // default identity Node verifies; for an IP target the `host` option
+      // supplies that identity so the certificate's IP SAN is checked. Without
+      // one of the two, Node compares against an empty DNS name and every
+      // IP-only certificate fails.
+      ...(net.isIP(host) === 0 ? { servername: host } : { host }),
       ALPNProtocols: ['http/1.1'],
+      ...(ca === undefined ? {} : { ca }),
     })
     secured.once('secureConnect', () => resolve(secured))
     secured.once('error', error => { secured.destroy(); reject(error) })
+    onSocket?.(secured)
   }), DIAL_TIMEOUT_MS, 'target TLS handshake', socket)
 }
 
 /** Plain TCP with the dial budget applied. */
-function netConnect(host, port) {
+function netConnect(host, port, onSocket) {
+  const socket = net.connect({ host, port })
   return withTimeout(new Promise((resolve, reject) => {
-    const socket = net.connect({ host, port })
     socket.once('connect', () => resolve(socket))
     socket.once('error', reject)
-  }), DIAL_TIMEOUT_MS, 'tcp connect')
+    onSocket?.(socket)
+  }), DIAL_TIMEOUT_MS, 'tcp connect', socket)
 }
 
 /**
  * HTTP CONNECT through an http(s) proxy — including the local mixed port a
  * managed mihomo opens, which speaks CONNECT like any other proxy.
  */
-async function httpConnect(proxy, targetHost, targetPort) {
-  let socket = await netConnect(proxy.hostname, Number(proxy.port) || (proxy.protocol === 'https:' ? 443 : 80))
+async function httpConnect(proxy, targetHost, targetPort, onSocket) {
+  let socket = await netConnect(proxy.hostname, Number(proxy.port) || (proxy.protocol === 'https:' ? 443 : 80), onSocket)
   try {
     if (proxy.protocol === 'https:') {
       socket = await withTimeout(new Promise((resolve, reject) => {
-        const secured = tls.connect({ socket, servername: net.isIP(proxy.hostname) === 0 ? proxy.hostname : undefined })
+        const secured = tls.connect({
+          socket,
+          // Same identity rule as the target handshake: SNI only for names,
+          // `host` only for an IP proxy so its IP SAN is still verified.
+          ...(net.isIP(proxy.hostname) === 0 ? { servername: proxy.hostname } : { host: proxy.hostname }),
+        })
         secured.once('secureConnect', () => resolve(secured))
         secured.once('error', error => { secured.destroy(); reject(error) })
+        onSocket?.(secured)
       }), DIAL_TIMEOUT_MS, 'proxy TLS handshake', socket)
     }
     const auth = proxy.username === '' ? '' : `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64')}\r\n`
@@ -434,8 +453,8 @@ async function httpConnect(proxy, targetHost, targetPort) {
  * exit must see the name, not this machine's DNS answer. Plain `socks5`
  * resolves locally first, per the scheme's definition.
  */
-async function socks5Connect(proxy, targetHost, targetPort, resolveAtProxy) {
-  const socket = await netConnect(proxy.hostname, Number(proxy.port) || 1080)
+async function socks5Connect(proxy, targetHost, targetPort, resolveAtProxy, onSocket) {
+  const socket = await netConnect(proxy.hostname, Number(proxy.port) || 1080, onSocket)
   try {
     const withAuth = proxy.username !== ''
     socket.write(Buffer.from(withAuth ? [0x05, 0x02, 0x00, 0x02] : [0x05, 0x01, 0x00]))
