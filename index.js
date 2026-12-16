@@ -413,7 +413,7 @@ export function apply(ctx, config) {
     onSealedUnavailable: () => logger.warn?.('our-free-model: the sealed lane is not available in this composition (no recognized host profile); its models stay hidden'),
     onTopology: () => emitTopology(),
   })
-  const { state, adapter, refreshCatalog, refreshAvailability, watchEgress, fetchListing, publicModelRows, syncAggregateCatalog } = modelRuntime
+  const { state, adapter, refreshCatalog, refreshAvailability, watchEgress, fetchListing, publicModelRows, syncAggregateCatalog, clearLaneBreaker, laneGate } = modelRuntime
   const runForwarded = modelRuntime.complete
 
   // ── registration ────────────────────────────────────────────────────────────
@@ -1042,7 +1042,7 @@ export function apply(ctx, config) {
   }
   const api = createApiRoutes({
     settings, stats, availability, catalog: () => modelRuntime.catalog, state,
-    refreshCatalog, refreshAvailability, syncForward, syncRelay, syncEgress,
+    refreshCatalog, refreshAvailability, syncForward, syncRelay, syncEgress, clearLaneBreaker, laneGate,
     onVisibilityChanged: emitTopology,
     pool: fetchPoolSnapshot,
     eacAuth,
@@ -1905,6 +1905,12 @@ export function createApiRoutes(deps) {
         await deps.refreshAvailability(true)
         return send(200, { ok: true, ...buildSummary(deps) })
       }
+      if (method === 'POST' && routePath === '/lane/clear') {
+        // Switching exits (or supplying a fresh lane exit proxy) turns the
+        // quota breaker off so the next request can try again on the new bucket.
+        const cleared = deps.clearLaneBreaker()
+        return send(200, { ok: true, cleared, ...buildSummary(deps) })
+      }
       if (method === 'GET' && routePath === '/forward/key') {
         return send(200, { key: deps.settings.get().forwardKey ?? '' })
       }
@@ -2310,6 +2316,11 @@ function buildSummary(deps) {
     settings: publicSettings(deps.settings.get(), forwardInfo, deps.egressInfo()),
     egress: forwardInfo.egress ?? snapshot.egress ?? null,
     outlet: deps.egressInfo(),
+    // The free lane's quota breaker state: null until a real verdict exists.
+    // laneGate is the evaluated verdict now, so the page can decide whether a
+    // countdown or release button applies without re-deriving the rules.
+    lane: snapshot.lane ?? null,
+    laneGate: deps.laneGate?.() ?? { ok: true },
     probedAt: snapshot.at ?? 0,
     announcementVersion: ANNOUNCEMENT_VERSION,
     version: deps.meta().version,

@@ -90,6 +90,7 @@ const suites = [
   ['truncation', 'truncation-test.mjs', []],
   ['recovery', 'recovery-test.mjs', []],
   ['retry-safety', 'retry-safety-test.mjs', []],
+  ['free-lane-quota', 'free-lane-quota-test.mjs', []],
   ['usage-sanitize', 'usage-sanitize-test.mjs', []],
   ['speed-stat', 'speed-stat-test.mjs', []],
   ['picker', 'picker-test.mjs', []],

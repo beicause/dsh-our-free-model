@@ -392,6 +392,15 @@ window.__ModuleLoader__.load({
         'free.tankLabel': '免费车道可用度',
         'free.tankNote': '水位 = 当前可用模型占比（{ok}/{total}）',
         'free.tankEmpty': '尚未探测，水位按已声明模型占位。',
+        'laneLock.title': '免费车道被本地锁住',
+        'laneLock.quota': '这个出口在 {since} 收到过一次 429，插件正在本地拒绝所有免费车道请求，直到 {until}。',
+        'laneLock.locked': '这个出口在 {since} 收到过一次客户端闸门拒绝（403），插件会一直本地拒绝，直到出口改变或你手动解除。',
+        'laneLock.stale': '上游可能早就恢复了。上面那次判定只代表当时那一刻——解除后下一回合会重新真实请求，若墙还在会立刻重新锁上，不会白烧配额。',
+        'laneLock.release': '解除车道锁定',
+        'laneLock.releasing': '解除中…',
+        'laneLock.released': '已解除。下一次请求会重新真实打向上游。',
+        'laneLock.failed': '解除失败：{message}',
+        'laneLock.hint': '这一层是本插件自己的保护，不是上游返回的错误。它存在的理由是：真的撞墙时不必每回合都等一轮超时。',
         'eac.title': 'EAC 模型',
         'eac.sub': '桌面端协付渠道：GitHub 登录并 star 本仓库后解锁，与免费车道互不影响。',
         'eac.tankLabel': '协付池压力',
@@ -1087,6 +1096,15 @@ window.__ModuleLoader__.load({
         'free.tankLabel': 'Free-lane availability',
         'free.tankNote': 'Water level = share of reachable models ({ok}/{total})',
         'free.tankEmpty': 'Not probed yet; the level stands at the declared roster.',
+        'laneLock.title': 'The free lane is held shut locally',
+        'laneLock.quota': 'This exit answered one 429 at {since}, so the plugin is refusing free-lane requests locally until {until}.',
+        'laneLock.locked': 'This exit answered one client-gate refusal (403) at {since}, so the plugin keeps refusing locally until the exit changes or you release it.',
+        'laneLock.stale': 'The upstream may well have recovered already. That verdict describes one moment; releasing sends the next turn upstream for real, and if the wall is still there it re-locks immediately at no quota cost.',
+        'laneLock.release': 'Release the lane lock',
+        'laneLock.releasing': 'Releasing…',
+        'laneLock.released': 'Released. The next request goes upstream for real.',
+        'laneLock.failed': 'Release failed: {message}',
+        'laneLock.hint': 'This layer is the plugin\'s own protection, not an error the upstream returned. It exists so a real wall costs one timed-out turn instead of every turn.',
         'eac.title': 'EAC models',
         'eac.sub': 'The desktop co-paid lane: unlocked by a GitHub login plus a star, independent of the free lane.',
         'eac.tankLabel': 'Co-paid pool pressure',
@@ -2442,6 +2460,20 @@ window.__ModuleLoader__.load({
       const hours = Math.round(minutes / 60)
       if (hours < 24) return zh ? `${hours} 小时前` : `${hours}h ago`
       return zh ? `${Math.round(hours / 24)} 天前` : `${Math.round(hours / 24)}d ago`
+    }
+
+    // A deadline is a countdown, not an age: floor the remaining time so the
+    // banner never claims a hold outlasts the window it was recorded with.
+    function until(ts, locale) {
+      if (!ts) return '—'
+      const zh = String(locale ?? '').toLowerCase().startsWith('zh')
+      const seconds = Math.max(1, Math.floor((ts - Date.now()) / 1000))
+      if (seconds < 60) return zh ? `${seconds} 秒后` : `in ${seconds}s`
+      const minutes = Math.floor(seconds / 60)
+      if (minutes < 60) return zh ? `${minutes} 分钟后` : `in ${minutes}m`
+      const hours = Math.floor(minutes / 60)
+      if (hours < 24) return zh ? `${hours} 小时后` : `in ${hours}h`
+      return zh ? `${Math.floor(hours / 24)} 天后` : `in ${Math.floor(hours / 24)}d`
     }
 
     function copy(text, done) {
@@ -6325,6 +6357,47 @@ window.__ModuleLoader__.load({
           h('span', null, t('sponsor.bannerCta')), h('span', { 'aria-hidden': 'true' }, '↗')))
     }
 
+    /**
+     * The free lane refuses locally while a recorded quota or client-gate window
+     * is open. That refusal is the plugin's own protection, so the page has to
+     * say why every turn fails and offer the one action that lifts it.
+     */
+    function LaneLockBanner(props) {
+      const { t, summary, busy } = props
+      const payload = summary?.data ?? summary
+      const gate = payload?.laneGate
+      const [pending, setPending] = useState(false)
+      const [note, setNote] = useState('')
+      if (gate === undefined || gate.ok !== false) return null
+      const since = Number.isFinite(gate.since) ? ago(gate.since, t.locale) : '—'
+      const liftsAt = Number.isFinite(gate.retryAt) ? until(gate.retryAt, t.locale) : '—'
+      const said = typeof gate.message === 'string' && gate.message.trim() !== '' ? gate.message.trim() : ''
+      const release = async () => {
+        setPending(true)
+        setNote('')
+        try {
+          await post('/lane/clear')
+          setNote(t('laneLock.released'))
+          summary.reload?.()
+        } catch (error) {
+          setNote(t('laneLock.failed').replace('{message}', String(error?.message ?? error).slice(0, 140)))
+        } finally {
+          setPending(false)
+        }
+      }
+      return h('div', { className: 'ofm_callout ofm_error', role: 'alert' },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, flex: 1, minWidth: 0 } },
+          h('strong', null, t('laneLock.title')),
+          h('span', null, (gate.state === 'locked' ? t('laneLock.locked') : t('laneLock.quota'))
+            .replace('{since}', since).replace('{until}', liftsAt)),
+          said === '' ? null : h('span', { className: 'ofm_mono', style: { opacity: 0.85, wordBreak: 'break-word' } }, said),
+          h('span', { className: 'ofm_note' }, t('laneLock.stale')),
+          h('span', { className: 'ofm_note' }, t('laneLock.hint')),
+          note === '' ? null : h('span', { className: 'ofm_note', role: 'status' }, note)),
+        h(Button, { kind: 'primary', disabled: busy || pending, onClick: release },
+          pending ? t('laneLock.releasing') : t('laneLock.release')))
+    }
+
     function FreePage(props) {
       const { t, data, counts, summary, stats, eacAuth, eacLogin, busy, catalogBusy, apply, bench, benches, refresh, reprobe } = props
       // The denominator is the free lane's own roster — the only slice the
@@ -6345,6 +6418,7 @@ window.__ModuleLoader__.load({
       const level = ratio >= 0.6 ? 'ok' : ratio >= 0.3 ? 'busy' : 'over'
       return h('div', { className: 'ofm_page' },
         h(SponsorBanner, { t }),
+        h(LaneLockBanner, { t, summary, busy }),
         h('header', { className: 'ofm_hero ofm_glass' },
           h('div', { className: 'ofm_pagehead' },
             h('div', { className: 'ofm_pagetitle' },

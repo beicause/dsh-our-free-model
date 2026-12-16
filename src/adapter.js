@@ -238,6 +238,7 @@ export class FreeModelAdapter {
       return
     }
     const tried = []
+    let lastFailure = null
     for (let index = 0; index < candidates.length; index += 1) {
       const candidate = candidates[index]
       const iterator = this.runSingle(options, candidate, snapshot, {
@@ -252,6 +253,9 @@ export class FreeModelAdapter {
       while (true) {
         const row = await iterator.next()
         if (row.done === true) { result = row.value; break }
+        if (row.value?.type === 'finish' && row.value.reason?.kind === 'error' && row.value.reason.failure) {
+          lastFailure = row.value.reason.failure
+        }
         if (committed) { yield row.value; continue }
         held.push(row.value)
         if (commitsAnswer(row.value)) {
@@ -278,8 +282,9 @@ export class FreeModelAdapter {
     }
     rejectedTurn(candidates.length)
     yield { type: 'finish', reason: { kind: 'error', failure: {
+      ...(lastFailure ?? {}),
       message: `the chain "${entry.name}" exhausted every candidate: ${tried.join('; ')}`,
-      code: CODE.server,
+      code: lastFailure?.code ?? CODE.server,
     } } }
   }
 
@@ -324,6 +329,29 @@ export class FreeModelAdapter {
     const sealed = isEacEntry(entry)
     const kilo = isKiloEntry(entry)
     const aggregate = isAggregateEntry(entry)
+    const freeLane = !sealed && !kilo && !aggregate && !isComboEntry(entry)
+    if (freeLane) {
+      // The upstream counts the free tier per egress IP: when a real 429 or a
+      // client-gate refusal opened a window on this exit, every request — any
+      // model, any session — would hit the same wall. Refuse locally instead
+      // of spending the turn against it. Kilo and aggregate channels have their
+      // own credentials and are unaffected.
+      const gate = this.deps.freeLaneGate?.()
+      if (gate?.ok === false) {
+        const since = Number.isFinite(gate.since) ? new Date(gate.since).toISOString() : ''
+        const until = Number.isFinite(gate.retryAt) ? new Date(gate.retryAt).toISOString() : ''
+        const lifted = gate.state === 'locked' ? 'changing the lane exit lifts it' : `it lifts at ${until}`
+        recordRejectedTurn()
+        yield { type: 'finish', reason: { kind: 'error', failure: {
+          message: `our free model is holding this lane shut locally: a ${gate.state === 'locked' ? 'client-gate refusal' : 'quota 429'}${since ? ` recorded at ${since}` : ''} opened a cooldown on this exit${gate.message ? ` (${gate.message})` : ''} — ${lifted}; clear the lane breaker (POST /lane/clear) to retry now, or switch the lane's exit proxy. Kilo and aggregate channels are unaffected`,
+          code: CODE.quota,
+          ...(Number.isFinite(gate.retryAt) ? { providerRetryAfterMs: Math.max(1000, gate.retryAt - Date.now()) } : {}),
+          laneQuota: true,
+          laneState: gate.state,
+        } } }
+        return { ok: false, advance: plan.allowAdvance === true && options.signal?.aborted !== true, verdict: null }
+      }
+    }
     // The absorbed channels speak the Chat wire regardless of what their ids
     // resemble; only the free lane splits endpoints per model, and an aggregate
     // row carries the wire its provider actually serves.
@@ -627,6 +655,7 @@ export class FreeModelAdapter {
           return { ok: false, ...advanceVerdict(CODE.empty, 'empty response') }
         }
         record(true, outcome, recovering ? { recovered: reason.kind === 'stop' } : {})
+        if (freeLane) this.deps.onFreeLaneOutcome?.({ entry, ok: true })
         finishTurn(true, recovering && reason.kind === 'stop', attempt + 1)
         yield { type: 'usage', usage: totalUsage }
         // Keep the provider token when the harness fallback maps an abnormal
@@ -637,6 +666,9 @@ export class FreeModelAdapter {
       } catch (error) {
         if (error?.code === CODE.region) this.deps.onRegionBlocked?.(entry.id)
         const aborted = options.signal?.aborted === true
+        if (freeLane && !aborted && error?.code !== CODE.aborted) {
+          this.deps.onFreeLaneOutcome?.({ entry, ok: false, error })
+        }
         let failure = toFailure(error)
         if (sealed && failure.code === CODE.server) failure = { ...failure, code: 'EAC_UPSTREAM_FAILED' }
         if ((delivered || partialOutcome?.sawToolCall === true) && this.providerRetryPolicy().retryableCodes.includes(failure.code)) {
