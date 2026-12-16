@@ -20,22 +20,6 @@ const FALLBACK_CATALOG = buildCatalog([
   'muse-spark-1.3-contributor-free', 'muse-spark-1.2-contributor-free',
 ])
 
-/**
- * Default window for a free-lane quota breaker when the upstream's 429 carries
- * no usable Retry-After. The upstream counts the free tier per egress IP and
- * answers an exhausted one with hours of Retry-After, so the lane assumes a
- * long window rather than re-asking. The upper clamp keeps the local window
- * short enough that a user who switched exits recovers without manual action.
- */
-const LANE_QUOTA_DEFAULT_MS = 6 * 60 * 60 * 1000
-const LANE_QUOTA_MAX_MS = 30 * 60 * 1000
-
-function laneWindowFor(retryAfterMs) {
-  const asked = Number(retryAfterMs)
-  if (!Number.isFinite(asked) || asked <= 0) return LANE_QUOTA_DEFAULT_MS
-  return Math.min(Math.trunc(asked), LANE_QUOTA_MAX_MS)
-}
-
 /** 路径由产品入口决定；核心不解析 DSH_HOME，也不发现宿主服务。 */
 export function createRuntimeStores({ dataDir, logger = console }) {
   if (typeof dataDir !== 'string' || !path.isAbsolute(dataDir)) {
@@ -136,87 +120,8 @@ export function createModelRuntime({
     membership: computeMembership(catalog, availability.get(), settings.get()),
     settings: settings.get(),
     attributionUserAgent,
-    lane: laneRow(),
   })
   const emitTopology = () => { if (!disposed) onTopology() }
-
-  // ── the free lane's quota breaker and passive availability ───────────────
-  /**
-   * The upstream counts the free tier per egress IP, and a burned one answers
-   * every request — any model, any session — with `FreeUsageLimitError` and a
-   * `Retry-After` of hours. The breaker records that answer once from real
-   * traffic and refuses every later request locally until the window ends, so
-   * the lane stops spending probes and turns against the wall. `state`:
-   *   - `ok`      — no verdict against the current exit.
-   *   - `quota`   — a real 429; `retryAt` is when the window ends.
-   *   - `locked`  — the client gate (`FreeTierError`): waiting cannot help;
-   *                 only a lane-exit change or a manual clear lifts it.
-   * An egress change clears the state either way: a new exit is a new bucket.
-   */
-  function laneRow() {
-    return availability.get().lane ?? null
-  }
-  function setLaneState(laneState, extra = {}) {
-    availability.edit(value => ({ ...value, lane: { state: laneState, at: Date.now(), ...extra } }))
-    availability.flush()
-    emitTopology()
-  }
-  function laneGate() {
-    const lane = laneRow()
-    if (!lane || lane.state === 'ok' || lane.state === undefined) return { ok: true }
-    if (lane.state === 'quota') {
-      if (!Number.isFinite(lane.retryAt) || lane.retryAt <= Date.now()) return { ok: true }
-      const since = lane.at ?? lane.retryAt
-      const retryAt = Math.min(lane.retryAt, since + LANE_QUOTA_MAX_MS)
-      if (retryAt <= Date.now()) return { ok: true }
-      return { ok: false, state: 'quota', retryAt, since: lane.at, message: lane.message ?? '' }
-    }
-    if (lane.state === 'locked') {
-      return { ok: false, state: 'locked', since: lane.at, message: lane.message ?? '' }
-    }
-    return { ok: true }
-  }
-  function clearLaneBreaker() {
-    const lane = laneRow()
-    if (!lane || lane.state === 'ok') return false
-    setLaneState('ok')
-    return true
-  }
-  function recordPassiveResult(model, resultState, extra = {}) {
-    availability.edit(value => ({
-      ...value,
-      results: {
-        ...value.results,
-        [model]: { ...(value.results?.[model] ?? {}), state: resultState, source: 'passive', at: Date.now(), ...extra },
-      },
-    }))
-    availability.flush()
-  }
-  function noteFreeLaneOutcome({ entry, ok, error } = {}) {
-    if (disposed || !entry || entry.channel) return
-    if (ok === true) {
-      // A real success is the strongest signal the lane is open: clear any
-      // breaker and record the model available from live traffic.
-      const lane = laneRow()
-      if (lane && lane.state !== 'ok') setLaneState('ok')
-      recordPassiveResult(entry.id, STATE.available)
-      return
-    }
-    const code = error?.code
-    if (code === CODE.quota) {
-      const retryAt = Date.now() + laneWindowFor(error?.providerRetryAfterMs)
-      setLaneState('quota', { retryAt, message: String(error?.message ?? 'free usage limit reached').slice(0, 300) })
-      recordPassiveResult(entry.id, STATE.throttled)
-      return
-    }
-    if (code === CODE.laneLocked) {
-      setLaneState('locked', { message: String(error?.message ?? 'the free tier answers this client only').slice(0, 300) })
-      recordPassiveResult(entry.id, STATE.unavailable)
-      return
-    }
-    if (code === CODE.region) recordPassiveResult(entry.id, STATE.regionBlocked)
-  }
-
   const adapter = new FreeModelAdapter({
     state,
     resolveImage,
@@ -228,9 +133,16 @@ export function createModelRuntime({
     },
     recordTurn: record => { if (!disposed) recordTurn(stats, record) },
     warn: message => logger.warn?.(message) ?? logger.log?.(message),
-    freeLaneGate: laneGate,
-    onFreeLaneOutcome: noteFreeLaneOutcome,
-    onRegionBlocked: modelId => { if (!disposed) recordPassiveResult(modelId, STATE.regionBlocked) },
+    onRegionBlocked: () => {
+      if (disposed || reprobeTimer !== undefined) return
+      reprobeTimer = setTimeout(() => {
+        reprobeTimer = undefined
+        if (!disposed) void refreshAvailability(true).catch(error => {
+          logger.warn?.(`our-free-model: region reprobe failed (${error?.message ?? error})`)
+        })
+      }, 4000)
+      reprobeTimer.unref?.()
+    },
   })
 
   // 手动强制刷新不能借用一个因限流而跳过探测的普通刷新。
@@ -395,8 +307,6 @@ export function createModelRuntime({
   }
   async function refreshAvailability(force = false) {
     if (disposed || (!force && probeBackoffUntil > Date.now())) return {}
-    const gate = laneGate()
-    if (!gate.ok) return { skipped: gate.state, retryAt: gate.retryAt, message: gate.message }
     if (probeRound !== null) return probeRound
     const round = runProbeRound()
     probeRound = round
@@ -412,23 +322,10 @@ export function createModelRuntime({
       || previous.ip !== seen.ip || (seen.country !== undefined && previous.country !== seen.country)
     egress = seen
     if (changed) {
-      // A new exit is a new quota bucket: the previous exit's results are
-      // marked stale and any breaker is cleared, but no probe is sent
-      // automatically — the next real turn (or a manual reprobe) learns the
-      // new exit's state without spending quota on speculation.
-      const expire = rows => Object.fromEntries(Object.entries(rows ?? {}).map(([id, row]) => [id, { ...row, stale: true }]))
-      const value = availability.get()
-      availability.update({
-        egress: seen,
-        at: 0,
-        results: expire(value.results),
-        manualResults: expire(value.manualResults),
-        lane: { state: 'ok', at: Date.now() },
-      })
+      availability.update({ egress: seen })
       availability.flush()
-      probeBackoffUntil = 0
-      emitTopology()
-      logger.info?.(`our-free-model: egress changed to ${seen.ip}${seen.country ? ` (${seen.country})` : ''}; previous availability marked stale`)
+      logger.info?.(`our-free-model: egress changed to ${seen.ip}${seen.country ? ` (${seen.country})` : ''}; re-probing availability`)
+      await refreshAvailability(true)
     }
     return true
   }
@@ -472,7 +369,6 @@ export function createModelRuntime({
 
   return {
     testModel, state, adapter, refreshCatalog, refreshSealedLane, refreshAvailability, watchEgress, fetchListing,
-    laneGate, clearLaneBreaker,
     complete: createForwardCompletion({
       adapter, signal: lifetime.signal,
       state: () => {
