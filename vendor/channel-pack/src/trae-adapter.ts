@@ -47,7 +47,9 @@ import {
   type TraeRemoteModel,
 } from './trae.js'
 import { TRAE, type TraeFallbackModel, type TraeProduct } from './trae-product.js'
-import { classifyTraeError, recordsTraeRateLimit, shouldRotateTraeAccount } from './trae-errors.js'
+import { classifyTraeError, recordsTraeRateLimit, shouldRotateTraeAccount, type TraeErrorKind } from './trae-errors.js'
+import { retryAfterMsFromResponse } from './retry-after.js'
+import { nextUtc8DayStartMs } from './model-queue.js'
 import { normalizeHarnessMessages } from './message-shape.js'
 import { rewriteTencentWireSystemMessages } from './tencent-fingerprint.js'
 import { createBlankReasoningSuppressor, createReasoningLoopDetector, hasUsableToolName, isProseTruncatedByStopString, isReasoningLoopGuardEnabled, isTruncatedArguments, normalizeToolArguments, readWithIdleTimeout, reasoningLoopFailure, resolveEmptyResponseReason, resolveToolPairing, splitThinkTaggedContent, stripBareThinkCloseTagIfEnabled, stripCourseLeakFromHistoryContent, stripCourseLeakIfEnabled } from './sse.js'
@@ -163,8 +165,47 @@ function resolveChunkTimeoutMs(): number {
   return Number.parseInt(process.env.DSH_TRAE_SSE_CHUNK_TIMEOUT_MS ?? '', 10) || 120_000
 }
 
-/** 限流重置时间的本地兜底（毫秒，1 小时）。 */
+/** 限流重置时间的本地兜底（毫秒，1 小时）。仅在类别无法分级时使用。 */
 const TRAE_RATE_LIMIT_FALLBACK_MS = 3_600_000
+
+/**
+ * 软限流（4011/429）与 404 的短冷却（毫秒，60 秒）。
+ *
+ * 对齐 `trae-credits.ts` 的 `classifyTraeCheckinError` 冷却表（SoftRate 60s）。
+ * 这类限流是上游**分钟级**的频率限制；用「1 小时」兜底会把几秒抖动放大成
+ * 一小时不可用 —— 正是「没用多少却报限额」的主因。
+ */
+const TRAE_RATE_LIMIT_SHORT_COOLDOWN_MS = 60_000
+
+/**
+ * Plan 权益不足（1005）的长冷却（毫秒，12 小时）。
+ *
+ * 对齐 `trae-credits.ts` 的 PlanLimit 冷却（43200s）。
+ */
+const TRAE_HARD_PLAN_COOLDOWN_MS = 43_200_000
+
+/**
+ * 计算某类别错误的模型级限流解禁时刻。
+ *
+ * 优先采信上游声明的等待时长（`retry-after`），否则按类别分级：
+ * - `hard-plan` → 12h；`quota-exceeded` → UTC+8 当日 24:00（额度按自然日重置）
+ * - `soft-rate` / `not-found` → 60s
+ * - 其余 → 1h 兜底（`recordsTraeRateLimit` 实际已排除这些类别）
+ */
+function traeRateLimitResetAtMs(
+  kind: TraeErrorKind,
+  upstreamRetryAfterMs: number | undefined,
+  nowMs: number,
+): number {
+  if (upstreamRetryAfterMs !== undefined) return nowMs + upstreamRetryAfterMs
+  switch (kind) {
+    case 'hard-plan': return nowMs + TRAE_HARD_PLAN_COOLDOWN_MS
+    case 'quota-exceeded': return nextUtc8DayStartMs(nowMs)
+    case 'soft-rate':
+    case 'not-found': return nowMs + TRAE_RATE_LIMIT_SHORT_COOLDOWN_MS
+    default: return nowMs + TRAE_RATE_LIMIT_FALLBACK_MS
+  }
+}
 
 /** 单次请求最多换几个账号（含首次），防雪崩。 */
 const TRAE_MAX_ROTATE = 3
@@ -202,6 +243,25 @@ const TRAE_ROTATABLE_STREAM_ERROR = 'TRAE_ROTATABLE_STREAM_ERROR'
  */
 function isRotatableStreamError(code: number): boolean {
   return code === 1005 || code === 4008 || code === 4011
+}
+
+/** 流内可换号错误码对应的分类（与 {@link isRotatableStreamError} 的三码同源）。 */
+function streamErrorKind(code: number): TraeErrorKind {
+  if (code === 1005) return 'hard-plan'
+  if (code === 4008) return 'quota-exceeded'
+  return 'soft-rate'
+}
+
+/**
+ * 携带分类的流内可换号错误。
+ *
+ * 外层换号循环要按类别决定冷却时长（60s vs 每日重置），故把 `kind` 随错误
+ * 一起带出，避免再按 message 反推分类。
+ */
+class TraeStreamRotationError extends LlmError {
+  constructor(message: string, readonly kind: TraeErrorKind) {
+    super(message, TRAE_ROTATABLE_STREAM_ERROR)
+  }
 }
 
 /**
@@ -1095,7 +1155,7 @@ export class TraeAdapter extends LlmAdapter {
             await this.options.accountPool.updateModelRateLimit(
               currentAccountId,
               options.model,
-              Date.now() + TRAE_RATE_LIMIT_FALLBACK_MS,
+              traeRateLimitResetAtMs(lastKind, retryAfterMsFromResponse(response.headers), Date.now()),
             )
           }
           const next = await this.options.accountPool.getAvailableAccount(
@@ -1151,6 +1211,7 @@ export class TraeAdapter extends LlmAdapter {
       } catch (error) {
         // ② 流内可换号错误 → 标记当前账号 + 取下一个账号重发。
         if (error instanceof LlmError && error.code === TRAE_ROTATABLE_STREAM_ERROR) {
+          const rotateKind: TraeErrorKind = error instanceof TraeStreamRotationError ? error.kind : 'soft-rate'
           // 无账号池、或换号预算用尽 → 如实抛出（去掉哨兵码，换真实语义）。
           if (this.options.accountPool === undefined || rotateBudget <= 0) {
             throw new LlmError(error.message, 'QUOTA_EXCEEDED')
@@ -1165,7 +1226,7 @@ export class TraeAdapter extends LlmAdapter {
             await this.options.accountPool.updateModelRateLimit(
               currentAccountId,
               options.model,
-              Date.now() + TRAE_RATE_LIMIT_FALLBACK_MS,
+              traeRateLimitResetAtMs(rotateKind, retryAfterMsFromResponse(response.headers), Date.now()),
             )
           }
           // 取下一个账号。
@@ -1549,7 +1610,7 @@ export class TraeAdapter extends LlmAdapter {
                   if (ev.errorCode !== undefined && ev.errorMessage !== undefined) {
                     const message = traeStreamErrorMessage(ev.errorCode, ev.errorMessage, options.model)
                     if (isRotatableStreamError(ev.errorCode) && !gotAnyContent) {
-                      throw new LlmError(message, TRAE_ROTATABLE_STREAM_ERROR)
+                      throw new TraeStreamRotationError(message, streamErrorKind(ev.errorCode))
                     }
                     // 4001（模型不可调用）不换号：换账号也是同一模型被拒。
                     throw new LlmError(

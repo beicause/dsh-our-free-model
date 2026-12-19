@@ -40916,11 +40916,39 @@ function resolveChunkTimeoutMs5() {
   return Number.parseInt(process.env.DSH_TRAE_SSE_CHUNK_TIMEOUT_MS ?? "", 10) || 12e4;
 }
 var TRAE_RATE_LIMIT_FALLBACK_MS = 36e5;
+var TRAE_RATE_LIMIT_SHORT_COOLDOWN_MS = 6e4;
+var TRAE_HARD_PLAN_COOLDOWN_MS = 432e5;
+function traeRateLimitResetAtMs(kind, upstreamRetryAfterMs, nowMs) {
+  if (upstreamRetryAfterMs !== void 0) return nowMs + upstreamRetryAfterMs;
+  switch (kind) {
+    case "hard-plan":
+      return nowMs + TRAE_HARD_PLAN_COOLDOWN_MS;
+    case "quota-exceeded":
+      return nextUtc8DayStartMs(nowMs);
+    case "soft-rate":
+    case "not-found":
+      return nowMs + TRAE_RATE_LIMIT_SHORT_COOLDOWN_MS;
+    default:
+      return nowMs + TRAE_RATE_LIMIT_FALLBACK_MS;
+  }
+}
 var TRAE_MAX_ROTATE = 3;
 var TRAE_ROTATABLE_STREAM_ERROR = "TRAE_ROTATABLE_STREAM_ERROR";
 function isRotatableStreamError(code) {
   return code === 1005 || code === 4008 || code === 4011;
 }
+function streamErrorKind(code) {
+  if (code === 1005) return "hard-plan";
+  if (code === 4008) return "quota-exceeded";
+  return "soft-rate";
+}
+var TraeStreamRotationError = class extends LlmError8 {
+  constructor(message2, kind) {
+    super(message2, TRAE_ROTATABLE_STREAM_ERROR);
+    this.kind = kind;
+  }
+  kind;
+};
 var TRAE_MACHINE_ID_ROTATE_EVERY = 4;
 function errorMessage5(error) {
   if (error instanceof Error) return error.message;
@@ -41447,7 +41475,7 @@ var TraeAdapter = class extends LlmAdapter5 {
             await this.options.accountPool.updateModelRateLimit(
               currentAccountId,
               options.model,
-              Date.now() + TRAE_RATE_LIMIT_FALLBACK_MS
+              traeRateLimitResetAtMs(lastKind, retryAfterMsFromResponse(response.headers), Date.now())
             );
           }
           const next = await this.options.accountPool.getAvailableAccount(
@@ -41489,6 +41517,7 @@ var TraeAdapter = class extends LlmAdapter5 {
         return;
       } catch (error) {
         if (error instanceof LlmError8 && error.code === TRAE_ROTATABLE_STREAM_ERROR) {
+          const rotateKind = error instanceof TraeStreamRotationError ? error.kind : "soft-rate";
           if (this.options.accountPool === void 0 || rotateBudget <= 0) {
             throw new LlmError8(error.message, "QUOTA_EXCEEDED");
           }
@@ -41498,7 +41527,7 @@ var TraeAdapter = class extends LlmAdapter5 {
             await this.options.accountPool.updateModelRateLimit(
               currentAccountId,
               options.model,
-              Date.now() + TRAE_RATE_LIMIT_FALLBACK_MS
+              traeRateLimitResetAtMs(rotateKind, retryAfterMsFromResponse(response.headers), Date.now())
             );
           }
           const next = await this.options.accountPool.getAvailableAccount(
@@ -41759,7 +41788,7 @@ var TraeAdapter = class extends LlmAdapter5 {
                   if (ev.errorCode !== void 0 && ev.errorMessage !== void 0) {
                     const message2 = traeStreamErrorMessage(ev.errorCode, ev.errorMessage, options.model);
                     if (isRotatableStreamError(ev.errorCode) && !gotAnyContent) {
-                      throw new LlmError8(message2, TRAE_ROTATABLE_STREAM_ERROR);
+                      throw new TraeStreamRotationError(message2, streamErrorKind(ev.errorCode));
                     }
                     throw new LlmError8(
                       message2,
@@ -64875,6 +64904,13 @@ data: ${JSON.stringify({ type, sequence_number: sequence++, ...payload })}
 }
 
 // vendor/channel-pack/src/openai-gateway/server.ts
+function gatewayOptions(request2, generate) {
+  const id = request2.headers["x-ofm-dsh-session"];
+  if ((generate.provider === "our-free-model" || generate.provider === "our-free-model-region") && typeof id === "string" && /^session-[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+    return markGatewayChannel({ ...generate, sessionId: id });
+  }
+  return markGatewayChannel(generate);
+}
 var BODY_LIMIT = 16 * 1024 * 1024;
 var defaultLogger = {
   info: (message2) => console.info(message2),
@@ -65064,7 +65100,7 @@ function createOpenAiGateway(options) {
         bridge: options.attachments,
         limits: options.imageLimits
       });
-      const stream = options.llm.stream(markGatewayChannel(generate));
+      const stream = options.llm.stream(gatewayOptions(request2, generate));
       const fullId = `${route.provider}/${route.model}`;
       if (body.stream === true) {
         writeSseHead(response);
@@ -65101,7 +65137,7 @@ function createOpenAiGateway(options) {
           `[openai-gateway] /v1/responses\uFF1A\u5DE5\u5177\u7C7B\u578B ${dropped.type}${dropped.name === void 0 ? "" : `\uFF08${dropped.name}\uFF09`} \u65E0\u6CD5\u7528 DSH \u7684 ToolSchema \u8868\u8FBE\uFF0C\u5DF2\u4ECE\u672C\u6B21\u8BF7\u6C42\u4E22\u5F03`
         );
       });
-      const stream = options.llm.stream(markGatewayChannel(generate));
+      const stream = options.llm.stream(gatewayOptions(request2, generate));
       const fullId = `${route.provider}/${route.model}`;
       const responseId = `resp_${randomUUID12().replaceAll("-", "")}`;
       if (body.stream === true) {

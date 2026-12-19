@@ -262,6 +262,8 @@ try {
     await stub.close()
   }
   }
+  // Import the relay only after the anonymous fixture has set its upstream URL.
+  if (sourceMode) await (await import('./channel-pr-fixes-test.mjs')).verifyRelaySessions()
 } finally {
   for (const cleanup of dispose.reverse()) await cleanup()
   globalThis.fetch = savedFetch
@@ -584,6 +586,91 @@ async function verifySourceRegressions({ ctx, adapters, call, creds }) {
     await collect(adapters.get('loomy').stream({ ...options, provider: 'loomy' }))
     assert.deepEqual(loomySends, ['a', 'b'], 'unlocked B remains usable while A is limited')
     console.log('ok  source loomy wiring: rotation preserves permanent-credit locks and model cooldowns')
+
+    // TRAE 分级冷却（「没用多少却报限额」的回归）：写进账号池的解禁时刻必须按
+    // 错误类别分级，并优先采信上游 retry-after；旧的「一律 +1h」兜底把
+    // 分钟级软限流放大成一小时，正是用户看到一用就限额的原因。
+    const { nextUtc8DayStartMs } = await import('../vendor/channel-pack/src/model-queue.ts')
+    const trae = adapters.get('trae')
+    const gradeAccounts = []
+    const addGradeAccount = async key => {
+      const accountId = `audit-trae-grade-${key}`
+      const ref = `AUDIT_TRAE_GRADE_${key.toUpperCase()}`
+      creds.set(ref, {
+        value: JSON.stringify({
+          ...traeCredential(key), access_token: `trae-grade-${key}`, refresh_token: `refresh-grade-${key}`,
+        }),
+      })
+      await ctx.accountPool.addAccount({
+        id: accountId, provider: 'trae', nickname: key, credentialRef: ref, enabled: true, refreshable: true, createdAt: 1,
+      })
+      const row = { accountId, ref }
+      added.push(row)
+      gradeAccounts.push(row)
+      return accountId
+    }
+    const clearGradeAccounts = async () => {
+      for (const row of gradeAccounts.splice(0)) {
+        await ctx.accountPool.removeAccount(row.accountId)
+        creds.delete(row.ref)
+        const at = added.indexOf(row)
+        if (at !== -1) added.splice(at, 1)
+      }
+    }
+    const markOf = accountId => ctx.accountPool.listAccountsByProvider('trae')
+      .find(account => account.id === accountId)?.modelRateLimits?.[options.model]
+    const assertMark = (label, accountId, expected, before, after) => {
+      const mark = markOf(accountId)
+      assert.ok(typeof mark === 'number', `trae cooldown ${label}: mark written`)
+      assert.ok(mark >= expected(before) && mark <= expected(after),
+        `trae cooldown ${label}: ${mark} within [${expected(before)}, ${expected(after)}]`)
+    }
+    for (const [key, status, body, headers, expected] of [
+      ['soft-4011', 400, '{"code":4011,"message":"rate limited"}', {}, now => now + 60_000],
+      ['rate-429', 429, 'too many requests', {}, now => now + 60_000],
+      ['plan-1005', 402, '{"code":1005,"message":"plan limit"}', {}, now => now + 43_200_000],
+      ['quota-4008', 402, '{"code":4008,"message":"quota exhausted"}', {}, nextUtc8DayStartMs],
+      ['retry-after', 402, '{"code":4008,"message":"quota exhausted"}', { 'retry-after': '120' }, now => now + 120_000],
+    ]) {
+      const accountId = await addGradeAccount(key)
+      auditFetch = async () => new Response(body, { status, headers })
+      const before = Date.now()
+      await assert.rejects(collect(trae.stream({ ...options, provider: 'trae' })))
+      const after = Date.now()
+      assertMark(key, accountId, expected, before, after)
+      await clearGradeAccounts()
+    }
+    const sseText = (event, payload) => `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`
+    for (const [key, code, expected] of [
+      ['stream-1005', 1005, now => now + 43_200_000],
+      ['stream-4008', 4008, nextUtc8DayStartMs],
+      ['stream-4011', 4011, now => now + 60_000],
+    ]) {
+      const accountId = await addGradeAccount(key)
+      const nextId = await addGradeAccount(`${key}-next`)
+      auditFetch = async (input, init) => {
+        const authorization = new Headers(init?.headers).get('authorization') ?? ''
+        if (authorization.includes(`trae-grade-${key}-next`)) {
+          return new Response(
+            sseText('output', { response: 'rotated' }) + sseText('done', { finish_reason: 'stop' }),
+            { headers: { 'content-type': 'text/event-stream' } },
+          )
+        }
+        return new Response(
+          sseText('error', { code, message: 'fixture stream error' }),
+          { headers: { 'content-type': 'text/event-stream' } },
+        )
+      }
+      const before = Date.now()
+      const chunks = await collect(trae.stream({ ...options, provider: 'trae' }))
+      const after = Date.now()
+      assert.ok(chunks.some(chunk => chunk.type === 'text-delta' && chunk.text === 'rotated'),
+        `trae cooldown ${key}: rotated to the next account`)
+      assertMark(key, accountId, expected, before, after)
+      assert.equal(markOf(nextId), undefined, `trae cooldown ${key}: healthy next account stays unmarked`)
+      await clearGradeAccounts()
+    }
+    console.log('ok  source trae wiring: graded rate-limit resets (4011/429 60s, 1005 12h, 4008 next UTC+8 day, retry-after wins)')
   } finally {
     auditFetch = undefined
     globalThis.fetch = originalFetch
