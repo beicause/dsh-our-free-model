@@ -192,6 +192,53 @@ async function verifyBuddyRequests() {
   console.log('ok  source PR #418: numeric/string 11128 preserves SSE detail without cooldown; real 11140 stays policy; prose and code prefixes stay ordinary')
 }
 
+export async function verifyRelaySessions() {
+  const { createOpenAiGateway } = await import('../vendor/channel-pack/src/openai-gateway/server.ts')
+  const { startChanRelay, setRelaySession } = await import('../src/chan-relay.js')
+  const reserve = net.createServer()
+  await new Promise(resolve => reserve.listen(0, '127.0.0.1', resolve))
+  const port = reserve.address().port
+  await new Promise(resolve => reserve.close(resolve))
+  const seen = []
+  const gateway = createOpenAiGateway({
+    env: { DSH_OPENAI_GATEWAY_PORT: String(port), DSH_OPENAI_GATEWAY_API_KEY: 'fixture-key' },
+    llm: { resolveModelInfo: async () => ({}), async *stream(options) {
+      seen.push(options.sessionId)
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    } },
+  })
+  let relay
+  try {
+    await gateway.start()
+    relay = await startChanRelay({ config: () => ({ enabled: true, host: '127.0.0.1', port: 0,
+      lanKey: 'relay', gatewayPort: port, gatewayKey: 'fixture-key' }) })
+    const baseURL = `http://127.0.0.1:${relay.port}/v1`
+    const request = { provider: 'our-free-model-local', model: 'our-free-model/example', baseURL }
+    for (const sessionId of ['session-a', 'session-a', 'session-b', undefined, 'invalid']) {
+      const headers = new Headers({ authorization: 'Bearer relay', 'content-type': 'application/json' })
+      setRelaySession({ ...request, sessionId }, headers, relay)
+      const status = await new Promise((resolve, reject) => {
+        const req = http.request(baseURL + '/chat/completions', { method: 'POST', headers: Object.fromEntries(headers) }, res => {
+          res.on('error', reject).once('end', () => resolve(res.statusCode))
+          res.resume()
+        })
+        req.on('error', reject)
+        req.end(JSON.stringify({ model: request.model, messages: [{ role: 'user', content: 'test' }] }))
+      })
+      assert.equal(status, 200)
+    }
+    assert.deepEqual(seen, ['session-a', 'session-a', 'session-b', undefined, undefined])
+    for (const override of [{ baseURL: 'https://example.org/v1' }, { model: 'buddy/example' }, { provider: 'other' }]) {
+      const headers = new Headers()
+      setRelaySession({ ...request, sessionId: 'session-a', ...override }, headers, relay)
+      assert.equal(headers.has('x-ofm-dsh-session'), false)
+    }
+  } finally {
+    await relay?.close()
+    await gateway.close()
+  }
+}
+
 async function verifyGatewayTeardown() {
   const { createOpenAiGateway } = await import('../vendor/channel-pack/src/openai-gateway/server.ts')
   for (const kind of ['idle', 'active-model-list', 'incomplete-headers', 'active-stream']) {

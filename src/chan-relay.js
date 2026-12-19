@@ -92,6 +92,15 @@ export function chanGatewayEnabled(env = process.env) {
   return raw !== '0' && raw !== 'false' && raw !== 'off' && raw !== 'no'
 }
 
+/** Forward DSH conversation identity only to this plugin’s loopback relay. */
+export function setRelaySession(request, headers, relay) {
+  if (!relay || request.provider !== 'our-free-model-local' || !/^our-free-model(?:-region)?\//.test(request.model)) return
+  if (request.baseURL?.replace(/\/+$/, '') !== `http://127.0.0.1:${relay.port}/v1`) return
+  if (typeof request.sessionId === 'string' && /^session-[a-zA-Z0-9_-]{1,128}$/.test(request.sessionId)) {
+    headers.set('x-ofm-dsh-session', request.sessionId)
+  }
+}
+
 /**
  * Bind the relay. `config()` is read per request, so a settings save applies
  * without a rebind (except host/port, which the caller rebinds for).

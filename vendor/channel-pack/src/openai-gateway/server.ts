@@ -67,6 +67,15 @@ export interface OpenAiGateway {
   apiKey: ApiKeySource
 }
 
+function gatewayOptions(request: IncomingMessage, generate: GenerateOptions): GenerateOptions {
+  const id = request.headers['x-ofm-dsh-session']
+  if ((generate.provider === 'our-free-model' || generate.provider === 'our-free-model-region')
+    && typeof id === 'string' && /^session-[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+    return markGatewayChannel({ ...generate, sessionId: id as GenerateOptions['sessionId'] })
+  }
+  return markGatewayChannel(generate)
+}
+
 const BODY_LIMIT = 16 * 1024 * 1024
 
 const defaultLogger: GatewayLogger = {
@@ -341,7 +350,7 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
         bridge: options.attachments,
         limits: options.imageLimits,
       })
-      const stream = options.llm.stream(markGatewayChannel(generate))
+      const stream = options.llm.stream(gatewayOptions(request, generate))
       const fullId = `${route.provider}/${route.model}`
       if (body.stream === true) {
         writeSseHead(response)
@@ -390,7 +399,7 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
           + ' 无法用 DSH 的 ToolSchema 表达，已从本次请求丢弃',
         )
       })
-      const stream = options.llm.stream(markGatewayChannel(generate))
+      const stream = options.llm.stream(gatewayOptions(request, generate))
       const fullId = `${route.provider}/${route.model}`
       // 响应 id 由网关生成：本网关**无状态**，这个 id 只用于客户端关联，
       // 不能拿它回来查（`GET /v1/responses/{id}` 一律 404）。
